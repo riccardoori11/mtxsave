@@ -244,8 +244,7 @@ zsh, and fish. `make install` (and `cmake --install`) installs all three.
 ## Development
 
 There is no test suite at the moment. The former Python integration and smoke
-tests are in git history at commit `1e2336f`. Architecture diagrams are in
-`docs/architecture/`.
+tests are in git history at commit `1e2336f`.
 
 ## License
 
