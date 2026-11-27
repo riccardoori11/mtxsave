@@ -23,7 +23,7 @@
 
 namespace work {
 namespace {
-constexpr const char* version = "0.4.0";
+constexpr const char* version = "0.4.1";
 class ProjectLock {
 public:
     ProjectLock(const Paths& paths, const std::string& name) {
