@@ -32,6 +32,7 @@ _mtxsave() {
         'save:save a running project'
         'kill:stop a project server without saving'
         'init:create a project configuration'
+        'rename:rename a stopped project'
         'delete:delete a project configuration'
         'list:list projects and their state'
         'config:print the path of a project configuration'
@@ -68,6 +69,9 @@ _mtxsave() {
             ;;
         delete|config)
             _arguments '1:project:_mtxsave_projects'
+            ;;
+        rename)
+            _arguments '1:project:_mtxsave_projects' '2:new project name: '
             ;;
         init)
             # NAME is new, so there is nothing to suggest for it.

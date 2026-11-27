@@ -43,7 +43,7 @@ _mtxsave() {
         if [[ $cur == -* ]]; then
             _mtxsave_add_matches "$cur" --help --version
         else
-            _mtxsave_add_matches "$cur" open save kill init delete list config help
+            _mtxsave_add_matches "$cur" open save kill init rename delete list config help
         fi
         return 0
     fi
@@ -52,8 +52,8 @@ _mtxsave() {
         open) options=(--no-attach --fresh) ;;
         save) options=(--quiet --all) ;;
         kill) ;;
-        delete|config)
-            # Exactly one project name.
+        delete|config|rename)
+            # One existing project name; rename's second (new) name has no suggestions.
             (( COMP_CWORD == 2 )) && [[ $cur != -* ]] || return 0
             while IFS= read -r candidate; do names+=("$candidate"); done \
                 < <(_mtxsave_project_names 2>/dev/null)

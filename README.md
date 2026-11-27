@@ -90,6 +90,7 @@ mtxsave                       # or just this: reopens the most recent project
 | `mtxsave save [NAME] [--quiet]` | Save a running project |
 | `mtxsave save --all [--quiet]` | Save every running project |
 | `mtxsave kill [NAME]` | Stop a project's server without saving |
+| `mtxsave rename OLD NEW` | Rename a project, keeping its snapshots. Stop the project first. |
 | `mtxsave delete NAME` | Delete a project configuration |
 | `mtxsave list` | List projects and whether each is `running`, `saved`, or `configured` |
 | `mtxsave config NAME` | Print the path of the project's configuration file |

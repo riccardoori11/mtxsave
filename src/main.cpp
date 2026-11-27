@@ -366,6 +366,90 @@ void delete_project(const Paths& paths, const std::string& name) {
         throw std::runtime_error("Cannot delete project configuration: " + file.string());
     std::cout << "Deleted " << name << "\n";
 }
+// The tmux session is named after the project when it is created. Rename it
+// in the snapshot the next open restores, so tmux shows the new name. Sessions
+// the user renamed themselves are left alone.
+void rename_snapshot_session(const fs::path& last, const std::string& old_name, const std::string& new_name) {
+    if (!fs::is_regular_file(last)) return;
+    const auto original = read_file(last);
+    std::istringstream input(original);
+    std::ostringstream output;
+    std::string line;
+    while (std::getline(input, line)) {
+        auto fields = split_tabs(line);
+        // pane and window lines name their session in field 1; state and
+        // grouped_session lines name two sessions, in fields 1 and 2.
+        const std::size_t end = (fields[0] == "state" || fields[0] == "grouped_session") ? 3
+                              : (fields[0] == "pane" || fields[0] == "window") ? 2 : 1;
+        for (std::size_t i = 1; i < end && i < fields.size(); ++i)
+            if (fields[i] == old_name) fields[i] = new_name;
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            if (i) output << '\t';
+            output << fields[i];
+        }
+        output << '\n';
+    }
+    if (output.str() != original) write_atomic(fs::canonical(last), output.str());
+}
+// Renames a stopped project: its configuration, its snapshots, and the
+// most-recent-project record. A running server keeps the old name in its
+// socket and save hooks, so it must be stopped first.
+void rename_project(const Paths& paths, const std::string& old_name, const std::string& new_name) {
+    validate_name(old_name);
+    validate_name(new_name);
+    if (old_name == new_name) throw std::runtime_error("The new name is the same as the old one.");
+    // Check before locking, which creates state folders, so a typo leaves nothing behind.
+    (void)existing_project_file(paths, old_name);
+    // Lock in name order, so that two renames cannot deadlock.
+    ProjectLock first_lock(paths, std::min(old_name, new_name));
+    ProjectLock second_lock(paths, std::max(old_name, new_name));
+    const auto old_file = existing_project_file(paths, old_name);
+    const auto new_file = paths.project(new_name);
+    if (fs::exists(fs::symlink_status(new_file)))
+        throw std::runtime_error("Project already exists: " + new_name + ". Nothing was renamed.");
+    if (executable("tmux")) {
+        if (running(old_name))
+            throw std::runtime_error("Project '" + old_name + "' is running. Detach from it to save it, "
+                                     "then stop it with: mtxsave kill " + old_name);
+        if (running(new_name))
+            throw std::runtime_error("A tmux server for '" + new_name + "' is running. Stop it with: mtxsave kill " + new_name);
+    }
+    const auto old_state = paths.project_state(old_name);
+    const auto new_state = paths.project_state(new_name);
+    // Locking created new_state with only its lock file. Anything else there
+    // belongs to a deleted project of that name and must not be mixed in.
+    for (const auto& entry : fs::directory_iterator(new_state))
+        if (entry.path().filename() != "lock")
+            throw std::runtime_error("Saved state from a deleted project named '" + new_name + "' is still in " +
+                                     new_state.string() + ". Remove it first. Nothing was renamed.");
+    std::vector<fs::path> entries;
+    for (const auto& entry : fs::directory_iterator(old_state))
+        if (entry.path().filename() != "lock") entries.push_back(entry.path().filename());
+    std::vector<fs::path> moved;
+    try {
+        for (const auto& entry : entries) {
+            fs::rename(old_state / entry, new_state / entry);
+            moved.push_back(entry);
+        }
+        rename_snapshot_session(paths.snapshots(new_name) / "last", old_name, new_name);
+        fs::rename(old_file, new_file);
+    } catch (...) {
+        // Put back whatever was moved, so the old project stays usable.
+        for (const auto& entry : moved) {
+            std::error_code ignored;
+            fs::rename(new_state / entry, old_state / entry, ignored);
+        }
+        throw;
+    }
+    const auto last_project = paths.state / "last-project";
+    if (fs::is_regular_file(last_project) && trim(read_file(last_project)) == old_name)
+        write_atomic(last_project, new_name + "\n");
+    // Best effort: the old state folder now holds only its lock file.
+    std::error_code ignored;
+    fs::remove(old_state / "lock", ignored);
+    fs::remove(old_state, ignored);
+    std::cout << "Renamed " << old_name << " to " << new_name << "\n";
+}
 void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh) {
     validate_name(name);
     {
@@ -479,6 +563,7 @@ void help() {
         "  mtxsave save [NAME] [--quiet]         Save a running project\n"
         "  mtxsave save --all [--quiet]          Save every running project\n"
         "  mtxsave kill [NAME]                   Stop a project server without saving\n"
+        "  mtxsave rename OLD NEW                Rename a stopped project\n"
         "  mtxsave delete NAME                   Delete a saved project configuration\n"
         "  mtxsave list                          List projects and their state\n"
         "  mtxsave config NAME                   Print the editable configuration path\n"
@@ -505,6 +590,11 @@ int main_impl(int argc, char** argv) {
     if (command == "delete") {
         if (argc != 3) throw std::runtime_error("Usage: mtxsave delete NAME");
         delete_project(paths, argv[2]);
+        return 0;
+    }
+    if (command == "rename") {
+        if (argc != 4) throw std::runtime_error("Usage: mtxsave rename OLD NEW");
+        rename_project(paths, argv[2], argv[3]);
         return 0;
     }
     if (command == "init") {

@@ -29,7 +29,7 @@ function __mtxsave_wants_project
     return 0
 end
 
-set -l commands open save kill init delete list config help
+set -l commands open save kill init rename delete list config help
 
 complete -c mtxsave -f
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -l help -d 'Show help'
@@ -38,6 +38,7 @@ complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a open -d 'R
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a save -d 'Save a running project'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a kill -d 'Stop a project server without saving'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a init -d 'Create a project configuration'
+complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a rename -d 'Rename a stopped project'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a delete -d 'Delete a project configuration'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a list -d 'List projects and their state'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a config -d 'Print the configuration path'
@@ -48,7 +49,7 @@ complete -c mtxsave -n '__fish_seen_subcommand_from open' -l fresh -d 'Build fro
 complete -c mtxsave -n '__fish_seen_subcommand_from save' -l quiet -d 'Print nothing on success'
 complete -c mtxsave -n '__fish_seen_subcommand_from save; and __mtxsave_wants_project' -l all -d 'Save every running project'
 
-complete -c mtxsave -n '__fish_seen_subcommand_from open save kill delete config; and __mtxsave_wants_project' \
+complete -c mtxsave -n '__fish_seen_subcommand_from open save kill rename delete config; and __mtxsave_wants_project' \
     -a '(__mtxsave_project_names)' -d Project
 
 # mtxsave init NAME --root DIRECTORY
