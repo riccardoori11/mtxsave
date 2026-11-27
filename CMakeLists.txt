@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mtxsave VERSION 0.3.0 LANGUAGES CXX)
+project(mtxsave VERSION 0.4.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR "mtxsave currently supports Linux.")
