@@ -1,0 +1,101 @@
+# Builds Linux binaries for each release and attaches them to it.
+# Each archive unpacks straight into ~/.local (or /usr/local):
+#   curl -fsSL https://github.com/OWNER/mtxsave/releases/latest/download/mtxsave-linux-$(uname -m).tar.gz | tar -xz -C ~/.local
+name: Release binaries
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build, such as v0.3.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # An older glibc than the runner's, so the binary runs on more distributions
+    # (glibc 2.34+: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and newer).
+    container: ubuntu:22.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            g++ make git ca-certificates
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build
+        # Link the C++ runtime in, so the only dependency is the C library.
+        run: make -j"$(nproc)" LDFLAGS="-static-libstdc++ -static-libgcc"
+
+      - name: Check that the version matches the tag
+        run: |
+          version="$(./build/mtxsave --version)"
+          if [ "$version" != "mtxsave ${TAG#v}" ]; then
+            echo "::error::Tag $TAG, but the binary reports: $version"
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          stage="$PWD/stage"
+          make install DESTDIR="$stage" PREFIX=
+          strip "$stage/bin/mtxsave"
+          install -Dm644 LICENSE "$stage/share/doc/mtxsave/LICENSE"
+          install -Dm644 README.md "$stage/share/doc/mtxsave/README.md"
+          for unit in contrib/systemd/*; do
+            install -Dm644 "$unit" "$stage/share/mtxsave/systemd/${unit##*/}"
+          done
+          # Files only, no directory entries: unpacking into ~/.local must not
+          # change the permissions of existing directories there.
+          (cd "$stage" && find . -type f | sort) |
+            tar -C "$stage" --no-recursion --owner=0 --group=0 --numeric-owner \
+              -czf "mtxsave-linux-${{ matrix.arch }}.tar.gz" -T -
+          tar -tzvf "mtxsave-linux-${{ matrix.arch }}.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mtxsave-linux-${{ matrix.arch }}
+          path: mtxsave-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+
+      - name: Write checksums
+        run: sha256sum mtxsave-linux-*.tar.gz | tee SHA256SUMS
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "mtxsave ${TAG#v}" --generate-notes
+          fi
+          gh release upload "$TAG" mtxsave-linux-*.tar.gz SHA256SUMS --clobber

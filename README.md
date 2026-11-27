@@ -45,6 +45,26 @@ plugin in your own `tmux.conf`; `mtxsave` loads it into each project server.
 
 ## Installation
 
+### Prebuilt binary
+
+Download the latest release for your machine (x86_64 or aarch64) and unpack it
+into `~/.local`:
+
+```sh
+curl -fsSL https://github.com/riccardoori11/mtxsave/releases/latest/download/mtxsave-linux-$(uname -m).tar.gz | tar -xz -C ~/.local
+```
+
+This installs `~/.local/bin/mtxsave`, shell completion for bash, zsh, and fish,
+and the optional systemd units in `~/.local/share/mtxsave/systemd/`. Make sure
+`~/.local/bin` is on your `PATH`. For a system-wide install, unpack into
+`/usr/local` with `sudo tar -xz -C /usr/local` instead. To upgrade, run the
+same command again.
+
+The binaries need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35,
+RHEL 9, and later). Each release lists their checksums in `SHA256SUMS`.
+
+### From source
+
 ```sh
 git clone https://github.com/riccardoori11/mtxsave.git
 cd mtxsave
@@ -177,12 +197,14 @@ incomplete snapshot, the previous snapshot is kept.
 
 ### Autosave with systemd (optional)
 
-`contrib/systemd/` has user units that save every running project every five
-minutes and when your session ends:
+mtxsave comes with user units that save every running project every five
+minutes and when your session ends. They're in `contrib/systemd/` in the
+source, or `~/.local/share/mtxsave/systemd/` with the prebuilt binary. Copy
+them from there:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp contrib/systemd/* ~/.config/systemd/user/
+cp contrib/systemd/* ~/.config/systemd/user/     # or ~/.local/share/mtxsave/systemd/*
 systemctl --user daemon-reload
 systemctl --user enable --now mtxsave-autosave.timer mtxsave-save-on-shutdown.service
 ```
