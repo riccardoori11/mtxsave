@@ -3,17 +3,17 @@
 function __mtxsave_project_names
     set -q HOME; or return
     set -l config_dir
-    if set -q WORK_CONFIG_HOME; and test -n "$WORK_CONFIG_HOME"
-        set config_dir $WORK_CONFIG_HOME
+    if set -q MTXSAVE_CONFIG_HOME; and test -n "$MTXSAVE_CONFIG_HOME"
+        set config_dir $MTXSAVE_CONFIG_HOME
     else if set -q XDG_CONFIG_HOME; and test -n "$XDG_CONFIG_HOME"
         string match -q '/*' -- $XDG_CONFIG_HOME; or return
-        set config_dir $XDG_CONFIG_HOME/work
+        set config_dir $XDG_CONFIG_HOME/mtxsave
     else
-        set config_dir $HOME/.config/work
+        set config_dir $HOME/.config/mtxsave
     end
-    for file in $config_dir/projects/*.work
+    for file in $config_dir/projects/*.conf
         test -f $file; or continue
-        string replace -r '^.*/(.*)\.work$' '$1' -- $file |
+        string replace -r '^.*/(.*)\.conf$' '$1' -- $file |
             string match -r '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$'
     end
 end

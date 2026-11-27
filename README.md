@@ -40,7 +40,7 @@ git clone https://github.com/tmux-plugins/tmux-resurrect ~/.tmux/plugins/tmux-re
 
 `mtxsave` finds tmux-resurrect in `$XDG_CONFIG_HOME/tmux/plugins/tmux-resurrect`,
 `~/.tmux/plugins/tmux-resurrect`, or `~/.config/tmux/plugins/tmux-resurrect`.
-For any other location, set `WORK_RESURRECT_DIR`. You don't need to load the
+For any other location, set `MTXSAVE_RESURRECT_DIR`. You don't need to load the
 plugin in your own `tmux.conf`; `mtxsave` loads it into each project server.
 
 ## Installation
@@ -62,6 +62,19 @@ cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake
 cmake --install build-cmake --prefix ~/.local
 ```
+
+### Upgrading from 0.2 or earlier
+
+Up to 0.2, files lived in `~/.config/work` and `~/.local/state/work`,
+project files were named `NAME.work`, and the variables were called
+`WORK_CONFIG_HOME`, `WORK_STATE_HOME`, and `WORK_RESURRECT_DIR`. The first time
+you run 0.3 or newer, it moves your projects and snapshots to the new
+locations and renames the project files to `NAME.conf`.
+
+Projects that are still running under the old version must be stopped first.
+`mtxsave` lists any it finds. Detach from each one, which saves it, and stop
+it with `tmux -L work-NAME kill-server`. If you set the `WORK_*` variables,
+rename them to `MTXSAVE_*` and move those folders yourself.
 
 ## Quick start
 
@@ -109,7 +122,7 @@ inside another tmux session.
 
 ## Project configuration
 
-Each project is a plain-text file in `~/.config/work/projects/NAME.work`:
+Each project is a plain-text file in `~/.config/mtxsave/projects/NAME.conf`:
 
 ```ini
 # Values are literal; do not add quotes.
@@ -149,7 +162,7 @@ snapshot, `mtxsave open` restores the snapshot instead. Use `mtxsave open --fres
 after you change the configuration.
 
 Settings for every project's tmux server, such as key bindings or a status
-bar, go in `~/.config/work/tmux.conf`.
+bar, go in `~/.config/mtxsave/tmux.conf`.
 
 ## Saving
 
@@ -208,15 +221,15 @@ zsh, and fish. `make install` (and `cmake --install`) installs all three.
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/work/projects/*.work` | Project configurations |
-| `~/.config/work/tmux.conf` | Optional shared tmux settings |
-| `~/.local/state/work/projects/NAME/` | Snapshots and generated tmux/tmuxinator files |
+| `~/.config/mtxsave/projects/*.conf` | Project configurations |
+| `~/.config/mtxsave/tmux.conf` | Optional shared tmux settings |
+| `~/.local/state/mtxsave/projects/NAME/` | Snapshots and generated tmux/tmuxinator files |
 
 | Variable | Effect |
 | --- | --- |
-| `WORK_CONFIG_HOME` | Overrides the configuration directory (default `$XDG_CONFIG_HOME/work`) |
-| `WORK_STATE_HOME` | Overrides the state directory (default `$XDG_STATE_HOME/work`). Must not contain whitespace, which tmux-resurrect doesn't support. |
-| `WORK_RESURRECT_DIR` | Location of the tmux-resurrect checkout |
+| `MTXSAVE_CONFIG_HOME` | Overrides the configuration directory (default `$XDG_CONFIG_HOME/mtxsave`) |
+| `MTXSAVE_STATE_HOME` | Overrides the state directory (default `$XDG_STATE_HOME/mtxsave`). Must not contain whitespace, which tmux-resurrect doesn't support. |
+| `MTXSAVE_RESURRECT_DIR` | Location of the tmux-resurrect checkout |
 
 ## Development
 

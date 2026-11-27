@@ -5,16 +5,16 @@
 _mtxsave_project_names() {
     local config_dir file name
     [[ -n ${HOME:-} ]] || return 0
-    if [[ -n ${WORK_CONFIG_HOME:-} ]]; then
-        config_dir=$WORK_CONFIG_HOME
+    if [[ -n ${MTXSAVE_CONFIG_HOME:-} ]]; then
+        config_dir=$MTXSAVE_CONFIG_HOME
     elif [[ -n ${XDG_CONFIG_HOME:-} ]]; then
         [[ $XDG_CONFIG_HOME == /* ]] || return 0
-        config_dir=$XDG_CONFIG_HOME/work
+        config_dir=$XDG_CONFIG_HOME/mtxsave
     else
-        config_dir=$HOME/.config/work
+        config_dir=$HOME/.config/mtxsave
     fi
-    for file in "$config_dir"/projects/*.work(N-.); do
-        name=${${file:t}%.work}
+    for file in "$config_dir"/projects/*.conf(N-.); do
+        name=${${file:t}%.conf}
         [[ $name =~ '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$' ]] && print -r -- "$name"
     done
 }
