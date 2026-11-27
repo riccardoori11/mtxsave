@@ -46,8 +46,8 @@ plugin in your own `tmux.conf`; `mtxsave` loads it into each project server.
 ## Installation
 
 ```sh
-git clone https://github.com/riccardoori11/MultiplexerSave.git
-cd MultiplexerSave
+git clone https://github.com/riccardoori11/mtxsave.git
+cd mtxsave
 make -j
 make install            # installs to ~/.local by default
 ```
@@ -182,7 +182,7 @@ installed it somewhere else.
 use it without installing, add this to `~/.bashrc`:
 
 ```sh
-source /path/to/MultiplexerSave/completions/bash/mtxsave
+source /path/to/mtxsave/completions/bash/mtxsave
 ```
 
 ## Files and environment
