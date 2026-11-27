@@ -2,250 +2,125 @@
 
 Per-project tmux workspaces that survive reboots.
 
-`mtxsave` gives every project its own tmux server and its own saved snapshot.
-`mtxsave open NAME` does whichever of these applies:
+Every project gets its own tmux server and its own snapshot. `mtxsave open NAME`
+reconnects to the project if it's running, restores its last snapshot if it
+isn't, or builds it from its configuration the first time. Detaching saves it.
 
-1. **Reconnect** if the project's server is still running.
-2. **Restore** the last snapshot (windows, panes, working directories, and
-   optionally Vim/Neovim sessions) if the server is gone.
-3. **Create** the windows and panes from the project's configuration if
-   there is no snapshot yet.
+## Install
 
-Detaching saves the project automatically, so closing the terminal or
-rebooting loses nothing. Each project runs on a separate tmux server, which
-means one project's snapshot never contains another project's sessions, and
-killing one project leaves the others alone.
-
-`mtxsave` is a small C++20 program. It saves and restores workspaces with
-[tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect), a tested copy
-of which comes with it.
-
-## Requirements
-
-- Linux
-- `tmux` and `bash`, for example `sudo dnf install tmux` or `sudo apt install tmux`
-- To build from source: a C++20 compiler (GCC 11+ or Clang 14+) with Make, or CMake 3.20+
-
-That's all: tmux-resurrect is included, and you don't need to load it in your
-own `tmux.conf`, because `mtxsave` loads it into each project server. To use a
-different tmux-resurrect checkout, set `MTXSAVE_RESURRECT_DIR`.
-
-## Installation
-
-### Prebuilt binary
-
-Download the latest release for your machine (x86_64 or aarch64) and unpack it
-into `~/.local`:
+Needs Linux, `tmux`, and `bash`. tmux-resurrect is bundled.
 
 ```sh
 curl -fsSL https://github.com/riccardoori11/mtxsave/releases/latest/download/mtxsave-linux-$(uname -m).tar.gz | tar -xz -C ~/.local
 ```
 
-This installs `~/.local/bin/mtxsave`, its bundled tmux-resurrect, shell
-completion for bash, zsh, and fish, and the optional systemd units in `~/.local/share/mtxsave/systemd/`. Make sure
-`~/.local/bin` is on your `PATH`. For a system-wide install, unpack into
-`/usr/local` with `sudo tar -xz -C /usr/local` instead. To upgrade, run the
-same command again.
+This installs to `~/.local` (make sure `~/.local/bin` is on your `PATH`). Run it
+again to upgrade. The binaries need glibc 2.34+ (Ubuntu 22.04, Debian 12,
+Fedora 35, or newer).
 
-The binaries need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35,
-RHEL 9, and later). Each release lists their checksums in `SHA256SUMS`.
-
-### From source
+From source, with a C++20 compiler:
 
 ```sh
-git clone https://github.com/riccardoori11/mtxsave.git
-cd mtxsave
-make -j
-make install            # installs to ~/.local by default
+git clone https://github.com/riccardoori11/mtxsave.git && cd mtxsave
+make -j && make install     # or PREFIX=/usr/local; CMake also works
 ```
-
-`make install` installs `~/.local/bin/mtxsave`, its bundled tmux-resurrect, and
-completion for bash, zsh, and fish.
-Use `make install PREFIX=/usr/local` (with `sudo`) for a system-wide install.
-
-With CMake instead:
-
-```sh
-cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build build-cmake
-cmake --install build-cmake --prefix ~/.local
-```
-
-### Upgrading from 0.2 or earlier
-
-Up to 0.2, files lived in `~/.config/work` and `~/.local/state/work`,
-project files were named `NAME.work`, and the variables were called
-`WORK_CONFIG_HOME`, `WORK_STATE_HOME`, and `WORK_RESURRECT_DIR`. The first time
-you run 0.3 or newer, it moves your projects and snapshots to the new
-locations and renames the project files to `NAME.conf`.
-
-Projects that are still running under the old version must be stopped first.
-`mtxsave` lists any it finds. Detach from each one, which saves it, and stop
-it with `tmux -L work-NAME kill-server`. If you set the `WORK_*` variables,
-rename them to `MTXSAVE_*` and move those folders yourself.
 
 ## Quick start
 
 ```sh
 cd ~/code/myapp
-mtxsave init myapp            # uses the current directory as the project root
-$EDITOR "$(mtxsave config myapp)"
+mtxsave init myapp                  # the current directory becomes the root
+$EDITOR "$(mtxsave config myapp)"   # describe windows and panes
 mtxsave open myapp
 ```
 
-Work as usual, then detach with `prefix d`. The project is saved. Later, even
-after a reboot:
-
-```sh
-mtxsave open myapp            # restores the saved workspace
-mtxsave                       # or just this: reopens the most recent project
-```
+Detach with `prefix d` and the project is saved. `mtxsave open myapp`, or just
+`mtxsave` for the most recent project, brings it back, even after a reboot.
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
+| `mtxsave open [NAME] [--fresh] [--no-attach]` | Reconnect, restore, or create, then attach |
 | `mtxsave` | Open the most recent project |
-| `mtxsave init NAME [--root DIR]` | Create a project configuration (root defaults to the current directory) |
-| `mtxsave open [NAME] [--no-attach] [--fresh]` | Reconnect, restore, or create, then attach |
-| `mtxsave save [NAME] [--quiet]` | Save a running project |
-| `mtxsave save --all [--quiet]` | Save every running project |
-| `mtxsave kill [NAME]` | Stop a project's server without saving |
-| `mtxsave rename OLD NEW` | Rename a project, keeping its snapshots. Stop the project first. |
-| `mtxsave delete NAME` | Delete a project and its snapshots. Stop the project first. This can't be undone. |
-| `mtxsave list` | List projects and whether each is `running`, `saved`, or `configured` |
-| `mtxsave config NAME` | Print the path of the project's configuration file |
+| `mtxsave init NAME [--root DIR]` | Create a project |
+| `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
+| `mtxsave kill [NAME]` | Stop a project without saving |
+| `mtxsave rename OLD NEW` | Rename a stopped project |
+| `mtxsave delete NAME` | Delete a stopped project and its snapshots |
+| `mtxsave list` | Show each project as `running`, `saved`, or `configured` |
+| `mtxsave config NAME` | Print the path of a project's configuration |
 
-`--fresh` ignores the snapshot and builds the workspace from the configuration
-(it has no effect when the project is already running). `--no-attach` starts
-or restores the project in the background.
+`--fresh` builds from the configuration instead of the snapshot. `--no-attach`
+starts the project in the background. Without `NAME`, commands use the
+project you're in, or else the most recent one.
 
-When `NAME` is omitted inside a project, `mtxsave` uses that project, so
-`mtxsave save` or `prefix C-s` inside tmux saves the current workspace. Outside
-tmux it uses the most recently opened project.
+## Configuration
 
-Project names are 1–48 letters, digits, underscores or hyphens, and must
-start with a letter or digit. Open projects from a regular terminal, not from
-inside another tmux session.
-
-## Project configuration
-
-Each project is a plain-text file in `~/.config/mtxsave/projects/NAME.conf`:
+Each project is a file in `~/.config/mtxsave/projects/NAME.conf`:
 
 ```ini
-# Values are literal; do not add quotes.
+# Required. Every pane starts here.
 root = ~/code/myapp
+# Restore Vim/Neovim from Session.vim (default: true).
 editor_sessions = true
-resurrect_processes = htop tail
+# Extra programs to restart on restore.
+resurrect_processes = htop
 
 [window code]
+# Each pane line is one pane.
 pane = nvim
 
 [window server]
+# main-vertical (default), main-horizontal, even-vertical, even-horizontal, tiled
 layout = even-horizontal
 pane = npm run dev
 pane = npm test -- --watch
 
 [window shell]
+# Blank: just a shell.
 pane =
 ```
 
-Global settings (before the first window):
-
-| Setting | Description |
-| --- | --- |
-| `root` | **Required.** Absolute path, or one starting with `~/`. All panes start here. |
-| `editor_sessions` | `true` (default) or `false`. When `true`, Vim and Neovim are restored from their session files (`Session.vim`, for example via [vim-obsession](https://github.com/tpope/vim-obsession)). |
-| `resurrect_processes` | Extra programs to restart on restore, in tmux-resurrect's [`@resurrect-processes` syntax](https://github.com/tmux-plugins/tmux-resurrect/blob/master/docs/restoring_programs.md). |
-
-Window settings (after `[window NAME]`):
-
-| Setting | Description |
-| --- | --- |
-| `pane` | **At least one required.** The command to run in a pane; leave it blank for a shell. Each extra `pane` line splits the window. |
-| `layout` | `main-vertical` (default), `main-horizontal`, `even-vertical`, `even-horizontal`, or `tiled`. |
-
-The configuration is only used to **create** a workspace. Once a project has a
-snapshot, `mtxsave open` restores the snapshot instead. Use `mtxsave open --fresh`
-after you change the configuration.
-
-Settings for every project's tmux server, such as key bindings or a status
-bar, go in `~/.config/mtxsave/tmux.conf`.
+Values are literal, so don't quote them, and comments go on their own lines.
+A configuration is only used to create a workspace: after changing it, run
+`mtxsave open --fresh` to rebuild. Shared tmux settings, such as key bindings,
+go in `~/.config/mtxsave/tmux.conf`.
 
 ## Saving
 
-A project is saved:
+Projects are saved when you detach, press `prefix C-s`, or run `mtxsave save`.
+Each save is checked, and a failed one keeps the previous snapshot.
 
-- whenever a client detaches,
-- when you press `prefix C-s` inside the project,
-- when you run `mtxsave save`.
-
-A save is checked before it's accepted. If tmux-resurrect fails or writes an
-incomplete snapshot, the previous snapshot is kept.
-
-### Autosave with systemd (optional)
-
-mtxsave comes with user units that save every running project every five
-minutes and when your session ends. They're in `contrib/systemd/` in the
-source, or `~/.local/share/mtxsave/systemd/` with the prebuilt binary. Copy
-them from there:
+To also save every five minutes and at logout, enable the bundled systemd units:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp contrib/systemd/* ~/.config/systemd/user/     # or ~/.local/share/mtxsave/systemd/*
+cp ~/.local/share/mtxsave/systemd/* ~/.config/systemd/user/   # or contrib/systemd/*
 systemctl --user daemon-reload
 systemctl --user enable --now mtxsave-autosave.timer mtxsave-save-on-shutdown.service
 ```
 
-The units expect `mtxsave` in `~/.local/bin`. Edit `ExecStart`/`ExecStop` if you
-installed it somewhere else.
-
 ## Shell completion
 
-Completion for commands, options, and project names is available for bash,
-zsh, and fish. `make install` (and `cmake --install`) installs all three.
+Bash, zsh, and fish completion are installed with mtxsave. For zsh with the
+`~/.local` install, add this to `~/.zshrc` before `compinit`:
 
-- **bash:** works after installing, given the `bash-completion` package. To
-  use it without installing, add this to `~/.bashrc`:
-
-  ```sh
-  source /path/to/mtxsave/completions/bash/mtxsave
-  ```
-
-- **zsh:** a system-wide install (`PREFIX=/usr/local`) works as is. With the
-  default `~/.local` prefix, add the directory to `fpath` in `~/.zshrc`,
-  before `compinit` runs (or before your framework, such as Oh My Zsh, loads):
-
-  ```sh
-  fpath=(~/.local/share/zsh/site-functions $fpath)
-  autoload -U compinit && compinit
-  ```
-
-  Run `rm -f ~/.zcompdump*` if the completion doesn't appear in a new shell.
-
-- **fish:** works after installing with either prefix. To use it without
-  installing, copy `completions/fish/mtxsave.fish` to
-  `~/.config/fish/completions/`.
+```sh
+fpath=(~/.local/share/zsh/site-functions $fpath)
+```
 
 ## Files and environment
 
-| Path | Contents |
+| | |
 | --- | --- |
-| `~/.config/mtxsave/projects/*.conf` | Project configurations |
-| `~/.config/mtxsave/tmux.conf` | Optional shared tmux settings |
-| `~/.local/state/mtxsave/projects/NAME/` | Snapshots and the generated tmux configuration |
+| `~/.config/mtxsave/` | Projects and the shared `tmux.conf` (`MTXSAVE_CONFIG_HOME` overrides) |
+| `~/.local/state/mtxsave/` | Snapshots (`MTXSAVE_STATE_HOME` overrides; no whitespace) |
+| `MTXSAVE_RESURRECT_DIR` | Use your own tmux-resurrect checkout instead of the bundled one |
 
-| Variable | Effect |
-| --- | --- |
-| `MTXSAVE_CONFIG_HOME` | Overrides the configuration directory (default `$XDG_CONFIG_HOME/mtxsave`) |
-| `MTXSAVE_STATE_HOME` | Overrides the state directory (default `$XDG_STATE_HOME/mtxsave`). Must not contain whitespace, which tmux-resurrect doesn't support. |
-| `MTXSAVE_RESURRECT_DIR` | A tmux-resurrect checkout to use instead of the bundled copy |
-
-## Development
-
-There is no test suite at the moment. The former Python integration and smoke
-tests are in git history at commit `1e2336f`.
+Upgrading from 0.2 or earlier, when the tool was called `work`, moves your
+projects automatically the first time you run mtxsave.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Bundled tmux-resurrect: [MIT](third_party/tmux-resurrect/LICENSE.md).
