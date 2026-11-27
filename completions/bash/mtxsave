@@ -1,5 +1,5 @@
-# Bash completion for work. Can also be sourced directly from ~/.bashrc.
-_work_project_names() (
+# Bash completion for mtxsave. Can also be sourced directly from ~/.bashrc.
+_mtxsave_project_names() (
     local config_dir path name LC_ALL=C
     [[ -n ${HOME:-} ]] || return 0
     if [[ -n ${WORK_CONFIG_HOME:-} ]]; then
@@ -24,8 +24,8 @@ _work_project_names() (
     done
 )
 
-_work_add_matches() {
-    # Usage: _work_add_matches CUR WORD...; appends WORDs starting with CUR.
+_mtxsave_add_matches() {
+    # Usage: _mtxsave_add_matches CUR WORD...; appends WORDs starting with CUR.
     local cur=$1 word
     shift
     for word in "$@"; do
@@ -33,7 +33,7 @@ _work_add_matches() {
     done
 }
 
-_work() {
+_mtxsave() {
     COMPREPLY=()
     local cur="${COMP_WORDS[COMP_CWORD]-}" command="${COMP_WORDS[1]-}"
     local word candidate i have_name=0 have_all=0
@@ -41,9 +41,9 @@ _work() {
 
     if (( COMP_CWORD == 1 )); then
         if [[ $cur == -* ]]; then
-            _work_add_matches "$cur" --help --version
+            _mtxsave_add_matches "$cur" --help --version
         else
-            _work_add_matches "$cur" open save kill init delete list config help
+            _mtxsave_add_matches "$cur" open save kill init delete list config help
         fi
         return 0
     fi
@@ -56,14 +56,14 @@ _work() {
             # Exactly one project name.
             (( COMP_CWORD == 2 )) && [[ $cur != -* ]] || return 0
             while IFS= read -r candidate; do names+=("$candidate"); done \
-                < <(_work_project_names 2>/dev/null)
-            _work_add_matches "$cur" "${names[@]}"
+                < <(_mtxsave_project_names 2>/dev/null)
+            _mtxsave_add_matches "$cur" "${names[@]}"
             return 0
             ;;
         init)
-            # work init NAME [--root DIRECTORY]; NAME is new, so nothing to suggest.
+            # mtxsave init NAME [--root DIRECTORY]; NAME is new, so nothing to suggest.
             if (( COMP_CWORD == 3 )); then
-                _work_add_matches "$cur" --root
+                _mtxsave_add_matches "$cur" --root
             elif (( COMP_CWORD == 4 )) && [[ ${COMP_WORDS[3]-} == --root ]]; then
                 compopt -o filenames 2>/dev/null
                 while IFS= read -r candidate; do COMPREPLY+=("$candidate"); done \
@@ -90,13 +90,13 @@ _work() {
     done
 
     if [[ $cur == -* ]] || (( have_name || have_all )); then
-        _work_add_matches "$cur" "${unused[@]}"
+        _mtxsave_add_matches "$cur" "${unused[@]}"
     else
         while IFS= read -r candidate; do names+=("$candidate"); done \
-            < <(_work_project_names 2>/dev/null)
-        _work_add_matches "$cur" "${names[@]}"
+            < <(_mtxsave_project_names 2>/dev/null)
+        _mtxsave_add_matches "$cur" "${names[@]}"
     fi
     return 0
 }
 # Leave filename fallback disabled, including when no project matches.
-complete -F _work work
+complete -F _mtxsave mtxsave

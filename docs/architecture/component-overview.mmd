@@ -1,5 +1,5 @@
 flowchart TD
-    User["User: work open / save / kill / init"]
+    User["User: mtxsave open / save / kill / init"]
     Main["main.cpp<br/>CLI and workspace coordination"]
     Project["project.cpp<br/>Configuration, paths, YAML, atomic writes"]
     Process["process.cpp<br/>Run external commands and capture results"]
@@ -20,4 +20,4 @@ flowchart TD
     Resurrect <--> Tmux
     Resurrect <--> Files
     Tmux --> Apps
-    Tmux -. "Detach hook invokes work save" .-> Main
+    Tmux -. "Detach hook invokes mtxsave save" .-> Main

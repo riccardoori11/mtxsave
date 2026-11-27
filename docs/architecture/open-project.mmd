@@ -1,5 +1,5 @@
 flowchart TD
-    Open["work open demo"] --> Config["Lock project and read configuration"]
+    Open["mtxsave open demo"] --> Config["Lock project and read configuration"]
     Config --> Running{"Server already running?"}
     Running -- Yes --> Reuse["Reuse workspace"]
     Running -- No --> Saved{"Snapshot exists<br/>and --fresh is absent?"}

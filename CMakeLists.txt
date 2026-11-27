@@ -1,14 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
-project(work VERSION 0.1.0 LANGUAGES CXX)
+project(mtxsave VERSION 0.1.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "work currently supports Linux.")
+  message(FATAL_ERROR "mtxsave currently supports Linux.")
 endif()
-add_executable(work src/main.cpp src/process.cpp src/project.cpp)
-target_include_directories(work PRIVATE include)
-target_compile_features(work PRIVATE cxx_std_20)
-target_compile_options(work PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+add_executable(mtxsave src/main.cpp src/process.cpp src/project.cpp)
+target_include_directories(mtxsave PRIVATE include)
+target_compile_features(mtxsave PRIVATE cxx_std_20)
+target_compile_options(mtxsave PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 include(GNUInstallDirs)
-install(TARGETS work RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES completions/bash/work
+install(TARGETS mtxsave RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES completions/bash/mtxsave
   DESTINATION ${CMAKE_INSTALL_DATADIR}/bash-completion/completions)

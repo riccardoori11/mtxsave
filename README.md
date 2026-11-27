@@ -1,9 +1,9 @@
-# work
+# mtxsave
 
 Per-project tmux workspaces that survive reboots.
 
-`work` gives every project its own tmux server and its own saved snapshot.
-`work open NAME` does whichever of these applies:
+`mtxsave` gives every project its own tmux server and its own saved snapshot.
+`mtxsave open NAME` does whichever of these applies:
 
 1. **Reconnect** if the project's server is still running.
 2. **Restore** the last snapshot (windows, panes, working directories, and
@@ -16,7 +16,7 @@ rebooting loses nothing. Each project runs on a separate tmux server, which
 means one project's snapshot never contains another project's sessions, and
 killing one project leaves the others alone.
 
-`work` is a small C++20 program built on
+`mtxsave` is a small C++20 program built on
 [tmuxinator](https://github.com/tmuxinator/tmuxinator), which creates the
 layouts, and [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect),
 which saves and restores them.
@@ -38,10 +38,10 @@ sudo apt install tmux tmuxinator
 git clone https://github.com/tmux-plugins/tmux-resurrect ~/.tmux/plugins/tmux-resurrect
 ```
 
-`work` finds tmux-resurrect in `$XDG_CONFIG_HOME/tmux/plugins/tmux-resurrect`,
+`mtxsave` finds tmux-resurrect in `$XDG_CONFIG_HOME/tmux/plugins/tmux-resurrect`,
 `~/.tmux/plugins/tmux-resurrect`, or `~/.config/tmux/plugins/tmux-resurrect`.
 For any other location, set `WORK_RESURRECT_DIR`. You don't need to load the
-plugin in your own `tmux.conf`; `work` loads it into each project server.
+plugin in your own `tmux.conf`; `mtxsave` loads it into each project server.
 
 ## Installation
 
@@ -52,7 +52,7 @@ make -j
 make install            # installs to ~/.local by default
 ```
 
-`make install` installs `~/.local/bin/work` and the bash completion script.
+`make install` installs `~/.local/bin/mtxsave` and the bash completion script.
 Use `make install PREFIX=/usr/local` (with `sudo`) for a system-wide install.
 
 With CMake instead:
@@ -67,39 +67,39 @@ cmake --install build-cmake --prefix ~/.local
 
 ```sh
 cd ~/code/myapp
-work init myapp            # uses the current directory as the project root
-$EDITOR "$(work config myapp)"
-work open myapp
+mtxsave init myapp            # uses the current directory as the project root
+$EDITOR "$(mtxsave config myapp)"
+mtxsave open myapp
 ```
 
 Work as usual, then detach with `prefix d`. The project is saved. Later, even
 after a reboot:
 
 ```sh
-work open myapp            # restores the saved workspace
-work                       # or just this: reopens the most recent project
+mtxsave open myapp            # restores the saved workspace
+mtxsave                       # or just this: reopens the most recent project
 ```
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `work` | Open the most recent project |
-| `work init NAME [--root DIR]` | Create a project configuration (root defaults to the current directory) |
-| `work open [NAME] [--no-attach] [--fresh]` | Reconnect, restore, or create, then attach |
-| `work save [NAME] [--quiet]` | Save a running project |
-| `work save --all [--quiet]` | Save every running project |
-| `work kill [NAME]` | Stop a project's server without saving |
-| `work delete NAME` | Delete a project configuration |
-| `work list` | List projects and whether each is `running`, `saved`, or `configured` |
-| `work config NAME` | Print the path of the project's configuration file |
+| `mtxsave` | Open the most recent project |
+| `mtxsave init NAME [--root DIR]` | Create a project configuration (root defaults to the current directory) |
+| `mtxsave open [NAME] [--no-attach] [--fresh]` | Reconnect, restore, or create, then attach |
+| `mtxsave save [NAME] [--quiet]` | Save a running project |
+| `mtxsave save --all [--quiet]` | Save every running project |
+| `mtxsave kill [NAME]` | Stop a project's server without saving |
+| `mtxsave delete NAME` | Delete a project configuration |
+| `mtxsave list` | List projects and whether each is `running`, `saved`, or `configured` |
+| `mtxsave config NAME` | Print the path of the project's configuration file |
 
 `--fresh` ignores the snapshot and builds the workspace from the configuration
 (it has no effect when the project is already running). `--no-attach` starts
 or restores the project in the background.
 
-When `NAME` is omitted inside a project, `work` uses that project, so
-`work save` or `prefix C-s` inside tmux saves the current workspace. Outside
+When `NAME` is omitted inside a project, `mtxsave` uses that project, so
+`mtxsave save` or `prefix C-s` inside tmux saves the current workspace. Outside
 tmux it uses the most recently opened project.
 
 Project names are 1–48 letters, digits, underscores or hyphens, and must
@@ -144,7 +144,7 @@ Window settings (after `[window NAME]`):
 | `layout` | `main-vertical` (default), `main-horizontal`, `even-vertical`, `even-horizontal`, or `tiled`. |
 
 The configuration is only used to **create** a workspace. Once a project has a
-snapshot, `work open` restores the snapshot instead. Use `work open --fresh`
+snapshot, `mtxsave open` restores the snapshot instead. Use `mtxsave open --fresh`
 after you change the configuration.
 
 Settings for every project's tmux server, such as key bindings or a status
@@ -156,7 +156,7 @@ A project is saved:
 
 - whenever a client detaches,
 - when you press `prefix C-s` inside the project,
-- when you run `work save`.
+- when you run `mtxsave save`.
 
 A save is checked before it's accepted. If tmux-resurrect fails or writes an
 incomplete snapshot, the previous snapshot is kept.
@@ -170,10 +170,10 @@ minutes and when your session ends:
 mkdir -p ~/.config/systemd/user
 cp contrib/systemd/* ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now work-autosave.timer work-save-on-shutdown.service
+systemctl --user enable --now mtxsave-autosave.timer mtxsave-save-on-shutdown.service
 ```
 
-The units expect `work` in `~/.local/bin`. Edit `ExecStart`/`ExecStop` if you
+The units expect `mtxsave` in `~/.local/bin`. Edit `ExecStart`/`ExecStop` if you
 installed it somewhere else.
 
 ## Shell completion
@@ -182,7 +182,7 @@ installed it somewhere else.
 use it without installing, add this to `~/.bashrc`:
 
 ```sh
-source /path/to/MultiplexerSave/completions/bash/work
+source /path/to/MultiplexerSave/completions/bash/mtxsave
 ```
 
 ## Files and environment

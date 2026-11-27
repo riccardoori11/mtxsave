@@ -6,17 +6,17 @@ SOURCES := src/main.cpp src/process.cpp src/project.cpp
 HEADERS := $(wildcard include/work/*.hpp)
 
 .PHONY: all install clean
-all: build/work
+all: build/mtxsave
 
-build/work: $(SOURCES) $(HEADERS)
+build/mtxsave: $(SOURCES) $(HEADERS)
 	mkdir -p build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-install: build/work
+install: build/mtxsave
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 build/work "$(DESTDIR)$(PREFIX)/bin/work"
+	install -m 755 build/mtxsave "$(DESTDIR)$(PREFIX)/bin/mtxsave"
 	install -d "$(DESTDIR)$(PREFIX)/share/bash-completion/completions"
-	install -m 644 completions/bash/work "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/work"
+	install -m 644 completions/bash/mtxsave "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/mtxsave"
 
 clean:
 	rm -rf build

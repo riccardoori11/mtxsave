@@ -1,0 +1,6 @@
+[Unit]
+Description=Save running mtxsave projects
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mtxsave save --all --quiet
