@@ -21,7 +21,7 @@
 
 namespace work {
 namespace {
-constexpr const char* version = "0.1.0";
+constexpr const char* version = "0.2.0";
 class ProjectLock {
 public:
     ProjectLock(const Paths& paths, const std::string& name) {
