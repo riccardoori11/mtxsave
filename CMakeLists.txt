@@ -12,3 +12,7 @@ include(GNUInstallDirs)
 install(TARGETS mtxsave RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES completions/bash/mtxsave
   DESTINATION ${CMAKE_INSTALL_DATADIR}/bash-completion/completions)
+install(FILES completions/zsh/_mtxsave
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/zsh/site-functions)
+install(FILES completions/fish/mtxsave.fish
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/fish/vendor_completions.d)

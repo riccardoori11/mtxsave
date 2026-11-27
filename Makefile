@@ -17,6 +17,10 @@ install: build/mtxsave
 	install -m 755 build/mtxsave "$(DESTDIR)$(PREFIX)/bin/mtxsave"
 	install -d "$(DESTDIR)$(PREFIX)/share/bash-completion/completions"
 	install -m 644 completions/bash/mtxsave "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/mtxsave"
+	install -d "$(DESTDIR)$(PREFIX)/share/zsh/site-functions"
+	install -m 644 completions/zsh/_mtxsave "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_mtxsave"
+	install -d "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d"
+	install -m 644 completions/fish/mtxsave.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/mtxsave.fish"
 
 clean:
 	rm -rf build

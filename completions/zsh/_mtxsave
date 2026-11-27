@@ -1,0 +1,81 @@
+#compdef mtxsave
+# Zsh completion for mtxsave. Install as _mtxsave in a directory on $fpath.
+
+# Prints configured project names, one per line.
+_mtxsave_project_names() {
+    local config_dir file name
+    [[ -n ${HOME:-} ]] || return 0
+    if [[ -n ${WORK_CONFIG_HOME:-} ]]; then
+        config_dir=$WORK_CONFIG_HOME
+    elif [[ -n ${XDG_CONFIG_HOME:-} ]]; then
+        [[ $XDG_CONFIG_HOME == /* ]] || return 0
+        config_dir=$XDG_CONFIG_HOME/work
+    else
+        config_dir=$HOME/.config/work
+    fi
+    for file in "$config_dir"/projects/*.work(N-.); do
+        name=${${file:t}%.work}
+        [[ $name =~ '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$' ]] && print -r -- "$name"
+    done
+}
+
+_mtxsave_projects() {
+    local -a names
+    names=(${(f)"$(_mtxsave_project_names 2>/dev/null)"})
+    _describe -t projects 'project' names
+}
+
+_mtxsave() {
+    local -a commands
+    commands=(
+        'open:reconnect, restore, or create a project, then attach'
+        'save:save a running project'
+        'kill:stop a project server without saving'
+        'init:create a project configuration'
+        'delete:delete a project configuration'
+        'list:list projects and their state'
+        'config:print the path of a project configuration'
+        'help:show help'
+    )
+
+    if (( CURRENT == 2 )); then
+        if [[ $PREFIX == -* ]]; then
+            _values 'option' '--help[show help]' '--version[show the version]'
+        else
+            _describe -t commands 'command' commands
+        fi
+        return
+    fi
+
+    local command=$words[2]
+    shift words
+    (( CURRENT-- ))
+    case $command in
+        open)
+            _arguments \
+                '--no-attach[start or restore without attaching]' \
+                '--fresh[build from the configuration, ignoring the snapshot]' \
+                '1::project:_mtxsave_projects'
+            ;;
+        save)
+            _arguments \
+                '--quiet[print nothing on success]' \
+                '(1)--all[save every running project]' \
+                '(--all)1::project:_mtxsave_projects'
+            ;;
+        kill)
+            _arguments '1::project:_mtxsave_projects'
+            ;;
+        delete|config)
+            _arguments '1:project:_mtxsave_projects'
+            ;;
+        init)
+            # NAME is new, so there is nothing to suggest for it.
+            _arguments \
+                '1:new project name: ' \
+                '--root[project root directory]:directory:_directories'
+            ;;
+    esac
+}
+
+_mtxsave "$@"

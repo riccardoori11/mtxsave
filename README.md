@@ -52,7 +52,7 @@ make -j
 make install            # installs to ~/.local by default
 ```
 
-`make install` installs `~/.local/bin/mtxsave` and the bash completion script.
+`make install` installs `~/.local/bin/mtxsave` and completion for bash, zsh, and fish.
 Use `make install PREFIX=/usr/local` (with `sudo`) for a system-wide install.
 
 With CMake instead:
@@ -178,12 +178,30 @@ installed it somewhere else.
 
 ## Shell completion
 
-`make install` installs bash completion for commands and project names. To
-use it without installing, add this to `~/.bashrc`:
+Completion for commands, options, and project names is available for bash,
+zsh, and fish. `make install` (and `cmake --install`) installs all three.
 
-```sh
-source /path/to/mtxsave/completions/bash/mtxsave
-```
+- **bash:** works after installing, given the `bash-completion` package. To
+  use it without installing, add this to `~/.bashrc`:
+
+  ```sh
+  source /path/to/mtxsave/completions/bash/mtxsave
+  ```
+
+- **zsh:** a system-wide install (`PREFIX=/usr/local`) works as is. With the
+  default `~/.local` prefix, add the directory to `fpath` in `~/.zshrc`,
+  before `compinit` runs (or before your framework, such as Oh My Zsh, loads):
+
+  ```sh
+  fpath=(~/.local/share/zsh/site-functions $fpath)
+  autoload -U compinit && compinit
+  ```
+
+  Run `rm -f ~/.zcompdump*` if the completion doesn't appear in a new shell.
+
+- **fish:** works after installing with either prefix. To use it without
+  installing, copy `completions/fish/mtxsave.fish` to
+  `~/.config/fish/completions/`.
 
 ## Files and environment
 
