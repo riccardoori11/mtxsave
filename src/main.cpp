@@ -358,13 +358,30 @@ void kill_project(const Paths& paths, const std::string& name) {
     tmux_check(name, {"kill-server"}, "Cannot kill project '" + name + "'");
     std::cout << "Killed " << name << "\n";
 }
+// Deletes a stopped project's configuration and its saved state (snapshots and
+// generated files). Also cleans up state left behind without a configuration.
 void delete_project(const Paths& paths, const std::string& name) {
     validate_name(name);
+    const auto file = paths.project(name);
+    const auto state = paths.project_state(name);
+    // Check before locking, which creates the state folder, so a typo leaves nothing behind.
+    if (!fs::exists(fs::symlink_status(file)) && !fs::exists(fs::symlink_status(state)))
+        (void)existing_project_file(paths, name);
     ProjectLock lock(paths, name);
-    const auto file = existing_project_file(paths, name);
-    if (!fs::remove(file))
+    // A running server would write a new snapshot when a client detaches.
+    if (executable("tmux") && running(name))
+        throw std::runtime_error("Project '" + name + "' is running. Stop it first with: mtxsave kill " + name);
+    if (fs::exists(fs::symlink_status(file)) && !fs::remove(file))
         throw std::runtime_error("Cannot delete project configuration: " + file.string());
-    std::cout << "Deleted " << name << "\n";
+    for (const auto& entry : fs::directory_iterator(state))
+        if (entry.path().filename() != "lock") fs::remove_all(entry.path());
+    const auto last_project = paths.state / "last-project";
+    if (fs::is_regular_file(last_project) && trim(read_file(last_project)) == name) fs::remove(last_project);
+    // Best effort: the state folder now holds only its lock file.
+    std::error_code ignored;
+    fs::remove(state / "lock", ignored);
+    fs::remove(state, ignored);
+    std::cout << "Deleted " << name << " and its snapshots\n";
 }
 // The tmux session is named after the project when it is created. Rename it
 // in the snapshot the next open restores, so tmux shows the new name. Sessions
@@ -421,7 +438,7 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     for (const auto& entry : fs::directory_iterator(new_state))
         if (entry.path().filename() != "lock")
             throw std::runtime_error("Saved state from a deleted project named '" + new_name + "' is still in " +
-                                     new_state.string() + ". Remove it first. Nothing was renamed.");
+                                     new_state.string() + ". Remove it with: mtxsave delete " + new_name + ". Nothing was renamed.");
     std::vector<fs::path> entries;
     for (const auto& entry : fs::directory_iterator(old_state))
         if (entry.path().filename() != "lock") entries.push_back(entry.path().filename());
@@ -564,7 +581,7 @@ void help() {
         "  mtxsave save --all [--quiet]          Save every running project\n"
         "  mtxsave kill [NAME]                   Stop a project server without saving\n"
         "  mtxsave rename OLD NEW                Rename a stopped project\n"
-        "  mtxsave delete NAME                   Delete a saved project configuration\n"
+        "  mtxsave delete NAME                   Delete a stopped project and its snapshots\n"
         "  mtxsave list                          List projects and their state\n"
         "  mtxsave config NAME                   Print the editable configuration path\n"
         "  mtxsave --help                        Show this help\n"
