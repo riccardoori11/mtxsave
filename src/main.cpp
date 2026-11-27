@@ -2,6 +2,7 @@
 #include "work/project.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -64,27 +65,33 @@ void tmux_check(const std::string& name, std::vector<std::string> args, const st
 }
 bool running(const std::string& name) { return tmux(name, {"has-session"}).exit_code == 0; }
 
+bool is_resurrect_checkout(const fs::path& dir) {
+    return fs::is_regular_file(dir / "resurrect.tmux") && fs::is_regular_file(dir / "scripts/save.sh") &&
+           fs::is_regular_file(dir / "scripts/restore.sh");
+}
+// Finds tmux-resurrect: MTXSAVE_RESURRECT_DIR, then the copy installed with
+// mtxsave (or, in a source tree, the vendored one), then the usual plugin folders.
 std::optional<fs::path> plugin_directory() {
     if (const char* path = std::getenv("MTXSAVE_RESURRECT_DIR"); path && *path) {
         const auto dir = fs::absolute(path);
-        if (fs::is_regular_file(dir / "resurrect.tmux") && fs::is_regular_file(dir / "scripts/save.sh") &&
-            fs::is_regular_file(dir / "scripts/restore.sh")) return dir;
+        if (is_resurrect_checkout(dir)) return dir;
         throw std::runtime_error("MTXSAVE_RESURRECT_DIR does not point to a tmux-resurrect checkout: " + dir.string());
     }
-    const fs::path user_home(std::getenv("HOME"));
-    std::vector<fs::path> candidates{user_home / ".tmux/plugins/tmux-resurrect",
-                                   user_home / ".config/tmux/plugins/tmux-resurrect"};
+    const auto prefix = fs::read_symlink("/proc/self/exe").parent_path().parent_path();
+    std::vector<fs::path> candidates{prefix / "share/mtxsave/tmux-resurrect", prefix / "third_party/tmux-resurrect"};
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg)
-        candidates.insert(candidates.begin(), fs::path(xdg) / "tmux/plugins/tmux-resurrect");
-    for (const auto& dir : candidates) {
-        if (fs::is_regular_file(dir / "resurrect.tmux") && fs::is_regular_file(dir / "scripts/save.sh") &&
-            fs::is_regular_file(dir / "scripts/restore.sh")) return dir;
-    }
+        candidates.push_back(fs::path(xdg) / "tmux/plugins/tmux-resurrect");
+    const fs::path user_home(std::getenv("HOME"));
+    candidates.push_back(user_home / ".tmux/plugins/tmux-resurrect");
+    candidates.push_back(user_home / ".config/tmux/plugins/tmux-resurrect");
+    for (const auto& dir : candidates)
+        if (is_resurrect_checkout(dir)) return dir;
     return std::nullopt;
 }
 fs::path require_plugin() {
     const auto dir = plugin_directory();
-    if (!dir) throw std::runtime_error("tmux-resurrect was not found. Install it under ~/.tmux/plugins/tmux-resurrect, or set MTXSAVE_RESURRECT_DIR.");
+    if (!dir) throw std::runtime_error("tmux-resurrect was not found. It is installed with mtxsave; if you moved the binary, "
+                                       "reinstall it, install tmux-resurrect under ~/.tmux/plugins/tmux-resurrect, or set MTXSAVE_RESURRECT_DIR.");
     require_executable("bash");
     return *dir;
 }
@@ -114,7 +121,9 @@ void prepare_config(const Paths& paths, const Project& project) {
            << "set-environment -g MTXSAVE_PROJECT " << tmux_quote(project.name) << "\n"
            << "set-option -g @resurrect-dir " << tmux_quote(snapshot_path) << "\n";
     write_atomic(dir / "tmux.conf", config.str());
-    write_atomic(dir / "tmuxinator.yml", tmuxinator_yaml(project, dir / "tmux.conf"));
+    // Versions before 0.4.0 generated a tmuxinator file here.
+    std::error_code ignored;
+    fs::remove(dir / "tmuxinator.yml", ignored);
 }
 void configure_server(const Paths& paths, const Project& project, const fs::path& plugin) {
     const auto& name = project.name;
@@ -467,6 +476,49 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     fs::remove(old_state, ignored);
     std::cout << "Renamed " << old_name << " to " << new_name << "\n";
 }
+// Builds the configured windows and panes in a new detached session named
+// after the project, the way tmuxinator did before 0.4.0. Windows and panes are
+// targeted by their ids (@1, %1), so base-index and pane-base-index settings in
+// tmux.conf don't matter.
+void create_workspace(const Paths& paths, const Project& project) {
+    const auto& name = project.name;
+    const auto root = project.root.string();
+    // Runs a tmux command that prints the id of what it created.
+    const auto create = [&](std::vector<std::string> args, const std::string& context) {
+        const auto result = tmux(name, std::move(args), OutputCapture::complete);
+        check(result, context);
+        return trim(result.output);
+    };
+    std::string first_window;
+    for (const auto& window : project.windows) {
+        const auto context = "Cannot create window " + window.name;
+        std::string window_id;
+        if (first_window.empty()) {
+            // The first command starts the server, so it loads the project's tmux.conf.
+            window_id = first_window = create({"-f", (paths.project_state(name) / "tmux.conf").string(),
+                "new-session", "-d", "-s", name, "-n", window.name, "-c", root, "-P", "-F", "#{window_id}"},
+                "Cannot create the project session");
+        } else {
+            window_id = create({"new-window", "-d", "-t", "=" + name + ":", "-n", window.name, "-c", root,
+                                "-P", "-F", "#{window_id}"}, context);
+        }
+        std::vector<std::string> panes{create({"display-message", "-p", "-t", window_id, "#{pane_id}"}, context)};
+        for (std::size_t i = 1; i < window.panes.size(); ++i) {
+            // Splitting the newest pane keeps panes in configuration order.
+            panes.push_back(create({"split-window", "-d", "-t", panes.back(), "-c", root, "-P", "-F", "#{pane_id}"}, context));
+            // Applying the layout after each split leaves room for the next one.
+            tmux_check(name, {"select-layout", "-t", window_id, window.layout}, context);
+        }
+        tmux_check(name, {"select-layout", "-t", window_id, window.layout}, context);
+        for (std::size_t i = 0; i < panes.size(); ++i) {
+            if (window.panes[i].empty()) continue;  // A blank pane is a shell.
+            tmux_check(name, {"send-keys", "-t", panes[i], "-l", window.panes[i]}, context);
+            tmux_check(name, {"send-keys", "-t", panes[i], "Enter"}, context);
+        }
+        tmux_check(name, {"select-pane", "-t", panes.front()}, context);
+    }
+    tmux_check(name, {"select-window", "-t", first_window}, "Cannot select the first window");
+}
 void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh) {
     validate_name(name);
     {
@@ -505,11 +557,8 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
             } else {
                 if (!fs::is_directory(project.root))
                     throw std::runtime_error("Project root does not exist: " + project.root.string());
-                require_executable("tmuxinator");
                 try {
-                    check(run({"tmuxinator", "start", name, "-p",
-                               (paths.project_state(name) / "tmuxinator.yml").string()}, OutputCapture::diagnostic, clean_tmux), "Project startup failed");
-                    if (!running(name)) throw std::runtime_error("tmuxinator did not create the expected project server.");
+                    create_workspace(paths, project);
                     configure_server(paths, project, plugin);
                 } catch (...) {
                     (void)tmux(name, {"kill-server"});
@@ -572,7 +621,7 @@ void list_projects(const Paths& paths) {
 }
 void help() {
     std::cout <<
-        "mtxsave " << version << " — project workspaces powered by tmuxinator + tmux-resurrect\n\n"
+        "mtxsave " << version << " — per-project tmux workspaces that survive reboots\n\n"
         "  mtxsave                               Open the most recent project\n"
         "  mtxsave init NAME [--root DIRECTORY]  Create a project configuration\n"
         "  mtxsave open [NAME] [--no-attach] [--fresh]\n"
@@ -652,8 +701,27 @@ void migrate_from_work(const Paths& paths) {
         if (!fs::exists(fs::symlink_status(target))) fs::rename(file, target);
     }
 }
+// Unless the locale is UTF-8, tmux replaces tabs in its output with
+// underscores, which breaks the tab-separated output that mtxsave and
+// tmux-resurrect read. tmux decides from the first of LC_ALL, LC_CTYPE and LANG
+// that is set. Only the character set is changed, not the language.
+void ensure_utf8_locale() {
+    const auto is_utf8 = [](const char* value) {
+        std::string text(value ? value : "");
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+        return text.find("utf-8") != std::string::npos || text.find("utf8") != std::string::npos;
+    };
+    if (const char* all = std::getenv("LC_ALL"); all && *all) {
+        if (!is_utf8(all)) ::setenv("LC_ALL", "C.UTF-8", 1);
+        return;
+    }
+    const char* ctype = std::getenv("LC_CTYPE");
+    const char* lang = std::getenv("LANG");
+    if (!is_utf8(ctype && *ctype ? ctype : lang)) ::setenv("LC_CTYPE", "C.UTF-8", 1);
+}
 int main_impl(int argc, char** argv) {
     ::umask(0077);
+    ensure_utf8_locale();
     if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "help")) { help(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "--version") { std::cout << "mtxsave " << version << "\n"; return 0; }
     const Paths paths = Paths::from_environment();

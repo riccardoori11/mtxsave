@@ -16,3 +16,11 @@ install(FILES completions/zsh/_mtxsave
   DESTINATION ${CMAKE_INSTALL_DATADIR}/zsh/site-functions)
 install(FILES completions/fish/mtxsave.fish
   DESTINATION ${CMAKE_INSTALL_DATADIR}/fish/vendor_completions.d)
+# Bundled tmux-resurrect; scripts keep their executable bit.
+set(MTXSAVE_EXEC_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+install(DIRECTORY third_party/tmux-resurrect/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/mtxsave/tmux-resurrect
+  FILE_PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ
+  PATTERN "*.sh" PERMISSIONS ${MTXSAVE_EXEC_PERMISSIONS}
+  PATTERN "*.exp" PERMISSIONS ${MTXSAVE_EXEC_PERMISSIONS}
+  PATTERN "resurrect.tmux" PERMISSIONS ${MTXSAVE_EXEC_PERMISSIONS})

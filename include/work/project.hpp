@@ -32,7 +32,6 @@ void validate_name(const std::string& name);
 fs::path existing_project_file(const Paths& paths, const std::string& name);
 Project read_project(const Paths& paths, const std::string& name);
 std::string project_template(const fs::path& root);
-std::string tmuxinator_yaml(const Project& project, const fs::path& config);
 void write_atomic(const fs::path& path, const std::string& content);
 std::string read_file(const fs::path& path);
 }

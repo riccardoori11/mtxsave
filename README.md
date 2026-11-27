@@ -16,32 +16,19 @@ rebooting loses nothing. Each project runs on a separate tmux server, which
 means one project's snapshot never contains another project's sessions, and
 killing one project leaves the others alone.
 
-`mtxsave` is a small C++20 program built on
-[tmuxinator](https://github.com/tmuxinator/tmuxinator), which creates the
-layouts, and [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect),
-which saves and restores them.
+`mtxsave` is a small C++20 program. It saves and restores workspaces with
+[tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect), a tested copy
+of which comes with it.
 
 ## Requirements
 
 - Linux
-- A C++20 compiler (GCC 11+ or Clang 14+) with Make, or CMake 3.20+
-- At runtime: `tmux`, `tmuxinator`, `bash`, and a tmux-resurrect checkout
+- `tmux` and `bash`, for example `sudo dnf install tmux` or `sudo apt install tmux`
+- To build from source: a C++20 compiler (GCC 11+ or Clang 14+) with Make, or CMake 3.20+
 
-Install the runtime dependencies. For example:
-
-```sh
-# Fedora
-sudo dnf install tmux rubygem-tmuxinator
-# Debian / Ubuntu
-sudo apt install tmux tmuxinator
-
-git clone https://github.com/tmux-plugins/tmux-resurrect ~/.tmux/plugins/tmux-resurrect
-```
-
-`mtxsave` finds tmux-resurrect in `$XDG_CONFIG_HOME/tmux/plugins/tmux-resurrect`,
-`~/.tmux/plugins/tmux-resurrect`, or `~/.config/tmux/plugins/tmux-resurrect`.
-For any other location, set `MTXSAVE_RESURRECT_DIR`. You don't need to load the
-plugin in your own `tmux.conf`; `mtxsave` loads it into each project server.
+That's all: tmux-resurrect is included, and you don't need to load it in your
+own `tmux.conf`, because `mtxsave` loads it into each project server. To use a
+different tmux-resurrect checkout, set `MTXSAVE_RESURRECT_DIR`.
 
 ## Installation
 
@@ -54,8 +41,8 @@ into `~/.local`:
 curl -fsSL https://github.com/riccardoori11/mtxsave/releases/latest/download/mtxsave-linux-$(uname -m).tar.gz | tar -xz -C ~/.local
 ```
 
-This installs `~/.local/bin/mtxsave`, shell completion for bash, zsh, and fish,
-and the optional systemd units in `~/.local/share/mtxsave/systemd/`. Make sure
+This installs `~/.local/bin/mtxsave`, its bundled tmux-resurrect, shell
+completion for bash, zsh, and fish, and the optional systemd units in `~/.local/share/mtxsave/systemd/`. Make sure
 `~/.local/bin` is on your `PATH`. For a system-wide install, unpack into
 `/usr/local` with `sudo tar -xz -C /usr/local` instead. To upgrade, run the
 same command again.
@@ -72,7 +59,8 @@ make -j
 make install            # installs to ~/.local by default
 ```
 
-`make install` installs `~/.local/bin/mtxsave` and completion for bash, zsh, and fish.
+`make install` installs `~/.local/bin/mtxsave`, its bundled tmux-resurrect, and
+completion for bash, zsh, and fish.
 Use `make install PREFIX=/usr/local` (with `sudo`) for a system-wide install.
 
 With CMake instead:
@@ -245,13 +233,13 @@ zsh, and fish. `make install` (and `cmake --install`) installs all three.
 | --- | --- |
 | `~/.config/mtxsave/projects/*.conf` | Project configurations |
 | `~/.config/mtxsave/tmux.conf` | Optional shared tmux settings |
-| `~/.local/state/mtxsave/projects/NAME/` | Snapshots and generated tmux/tmuxinator files |
+| `~/.local/state/mtxsave/projects/NAME/` | Snapshots and the generated tmux configuration |
 
 | Variable | Effect |
 | --- | --- |
 | `MTXSAVE_CONFIG_HOME` | Overrides the configuration directory (default `$XDG_CONFIG_HOME/mtxsave`) |
 | `MTXSAVE_STATE_HOME` | Overrides the state directory (default `$XDG_STATE_HOME/mtxsave`). Must not contain whitespace, which tmux-resurrect doesn't support. |
-| `MTXSAVE_RESURRECT_DIR` | Location of the tmux-resurrect checkout |
+| `MTXSAVE_RESURRECT_DIR` | A tmux-resurrect checkout to use instead of the bundled copy |
 
 ## Development
 

@@ -1,12 +1,11 @@
 flowchart TD
     User["User: mtxsave open / save / kill / init"]
     Main["main.cpp<br/>CLI and workspace coordination"]
-    Project["project.cpp<br/>Configuration, paths, YAML, atomic writes"]
+    Project["project.cpp<br/>Configuration, paths, atomic writes"]
     Process["process.cpp<br/>Run external commands and capture results"]
     Files[("Configuration and state files")]
     Tmux["tmux<br/>Dedicated server per project"]
-    Inator["tmuxinator<br/>Create initial workspace"]
-    Resurrect["tmux-resurrect<br/>Save and restore workspace"]
+    Resurrect["tmux-resurrect (bundled)<br/>Save and restore workspace"]
     Apps["Windows and panes<br/>Shells, editors, other programs"]
 
     User --> Main
@@ -14,9 +13,7 @@ flowchart TD
     Project <--> Files
     Main --> Process
     Process --> Tmux
-    Process --> Inator
     Process --> Resurrect
-    Inator --> Tmux
     Resurrect <--> Tmux
     Resurrect <--> Files
     Tmux --> Apps
