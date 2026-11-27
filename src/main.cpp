@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -255,12 +256,41 @@ std::string current_project(const Paths& paths) {
     validate_name(name);
     return name;
 }
+// Points the `last` snapshot link at target, replacing the link atomically.
+void point_last_at(const fs::path& last, const fs::path& target) {
+    const auto temporary = last.string() + ".relink-" + std::to_string(::getpid());
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
+    fs::create_symlink(target, temporary);
+    fs::rename(temporary, last);
+}
+// Holds back Ctrl-C and other termination signals while a save has changed the
+// server's hooks, so they are always put back. A signal that arrives meanwhile
+// is delivered when the guard ends. Child processes get an empty signal mask
+// (see run), so Ctrl-C still stops tmux-resurrect itself.
+class TerminationSignalsHeld {
+public:
+    TerminationSignalsHeld() {
+        sigset_t signals;
+        sigemptyset(&signals);
+        for (const int signal : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) sigaddset(&signals, signal);
+        ::sigprocmask(SIG_BLOCK, &signals, &previous_);
+    }
+    ~TerminationSignalsHeld() { ::sigprocmask(SIG_SETMASK, &previous_, nullptr); }
+    TerminationSignalsHeld(const TerminationSignalsHeld&) = delete;
+    TerminationSignalsHeld& operator=(const TerminationSignalsHeld&) = delete;
+private:
+    sigset_t previous_{};
+};
 void save_project(const Paths& paths, const std::string& name, bool quiet) {
     validate_name(name);
     require_executable("tmux");
     const auto plugin = require_plugin();
+    const auto not_running = "Project '" + name + "' is not running; its previous snapshot was left untouched.";
+    // Check before locking, which creates the state folder, so a typo leaves nothing behind.
+    if (!fs::exists(paths.project_state(name)) && !running(name)) throw std::runtime_error(not_running);
     ProjectLock lock(paths, name);
-    if (!running(name)) throw std::runtime_error("Project '" + name + "' is not running; its previous snapshot was left untouched.");
+    if (!running(name)) throw std::runtime_error(not_running);
     prepare_snapshot_directory(paths, name);
     tmux_check(name, {"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()}, "Cannot set snapshot directory");
     const auto last = paths.snapshots(name) / "last";
@@ -280,8 +310,13 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
     // snapshot was written even when `last` is unchanged.
     const std::string completion_option = "@resurrect-hook-post-save-all";
     const std::string layout_option = "@resurrect-hook-post-save-layout";
-    const auto old_completion_hook = read_hook(completion_option);
-    const auto old_layout_hook = read_hook(layout_option);
+    // A save that was killed before 0.4.1 could leave its hooks behind. Those are
+    // mtxsave's own, never the user's, so they are dropped rather than chained.
+    const auto marker_folder = paths.project_state(name).string() + "/save-";
+    auto old_completion_hook = read_hook(completion_option);
+    auto old_layout_hook = read_hook(layout_option);
+    if (old_completion_hook.find(marker_folder) != std::string::npos) old_completion_hook.clear();
+    if (old_layout_hook.find("_work_layout_written") != std::string::npos) old_layout_hook.clear();
     const auto marker_prefix = "save-" + std::to_string(::getpid());
     const auto marker = paths.project_state(name) / (marker_prefix + "-completed");
     const auto layout_marker = paths.project_state(name) / (marker_prefix + "-written");
@@ -307,6 +342,7 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
         }
         remove_markers();
     };
+    const TerminationSignalsHeld signals_held;
     try {
         tmux_check(name, {"set-option", "-g", completion_option, completion_hook}, "Cannot configure save completion check");
         tmux_check(name, {"set-option", "-g", layout_option, layout_hook}, "Cannot configure snapshot write check");
@@ -334,6 +370,16 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
         const auto expected = live_panes(name);
         if (saved_panes(last, false) != expected)
             throw std::runtime_error("Snapshot does not contain all current panes. Saving was not verified.");
+        // Resurrect drops a snapshot identical to the previous one, but compares
+        // before the normalization above. For a pane with an empty title its tab
+        // parsing shifts the fields, so its output never matches the normalized
+        // file and every save was kept. Drop the duplicate here instead.
+        if (previous_link && fs::is_symlink(last) && fs::read_symlink(last) != previous_target &&
+            fs::is_regular_file(previous_path) && read_file(last) == previous_content) {
+            const auto duplicate = fs::canonical(last);
+            point_last_at(last, previous_target);
+            fs::remove(duplicate);
+        }
         reset_hooks();
     } catch (...) {
         reset_hooks();
@@ -346,13 +392,7 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
                                            read_file(previous_path) == previous_content;
             if (previous_file && !content_unchanged) write_atomic(previous_path, previous_content);
             if (previous_link) {
-                if (!link_unchanged) {
-                    const auto temporary_link = last.string() + ".rollback-" + std::to_string(::getpid());
-                    std::error_code link_error;
-                    fs::remove(temporary_link, link_error);
-                    fs::create_symlink(previous_target, temporary_link);
-                    fs::rename(temporary_link, last);
-                }
+                if (!link_unchanged) point_last_at(last, previous_target);
             } else if (previous_file && !content_unchanged) write_atomic(last, previous_content);
             else if (!previous_file) { std::error_code last_error; fs::remove(last, last_error); }
         } catch (...) { /* Keep reporting the original failure. */ }
@@ -363,7 +403,11 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
 void kill_project(const Paths& paths, const std::string& name) {
     validate_name(name);
     require_executable("tmux");
+    // Check before locking, which creates the state folder, so a typo leaves nothing behind.
+    if (!fs::exists(paths.project_state(name)) && !running(name))
+        throw std::runtime_error("Project '" + name + "' is not running.");
     ProjectLock lock(paths, name);
+    if (!running(name)) throw std::runtime_error("Project '" + name + "' is not running.");
     tmux_check(name, {"kill-server"}, "Cannot kill project '" + name + "'");
     std::cout << "Killed " << name << "\n";
 }
@@ -521,6 +565,8 @@ void create_workspace(const Paths& paths, const Project& project) {
 }
 void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh) {
     validate_name(name);
+    // Check before locking, which creates the state folder, so a typo leaves nothing behind.
+    (void)existing_project_file(paths, name);
     {
         ProjectLock lock(paths, name);
         const auto project = read_project(paths, name);

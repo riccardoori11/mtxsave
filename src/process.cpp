@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <map>
+#include <signal.h>
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/wait.h>
@@ -80,6 +81,18 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
         throw std::runtime_error("pipe: " + std::string(std::strerror(errno)));
     Descriptor reader(fds[0]), writer(fds[1]);
     SpawnActions actions;
+    // Children start with no blocked signals, even while this process holds
+    // some back (see TerminationSignalsHeld in main.cpp).
+    posix_spawnattr_t attributes;
+    if (const int error = posix_spawnattr_init(&attributes)) throw std::runtime_error(std::strerror(error));
+    struct AttributesGuard {
+        posix_spawnattr_t* value;
+        ~AttributesGuard() { posix_spawnattr_destroy(value); }
+    } attributes_guard{&attributes};
+    sigset_t no_signals;
+    sigemptyset(&no_signals);
+    if (const int error = posix_spawnattr_setsigmask(&attributes, &no_signals)) throw std::runtime_error(std::strerror(error));
+    if (const int error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK)) throw std::runtime_error(std::strerror(error));
     if (captured) {
         for (const int target : {STDOUT_FILENO, STDERR_FILENO}) {
             const int error = posix_spawn_file_actions_adddup2(&actions.actions, writer.get(), target);
@@ -91,7 +104,7 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
         }
     }
     pid_t pid{};
-    const int error = posix_spawnp(&pid, argv[0], &actions.actions, nullptr, argv.data(), envp.data());
+    const int error = posix_spawnp(&pid, argv[0], &actions.actions, &attributes, argv.data(), envp.data());
     if (error) throw std::runtime_error("Cannot run " + args[0] + ": " + std::strerror(error));
     writer.close();
 
