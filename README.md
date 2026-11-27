@@ -2,9 +2,10 @@
 
 Per-project tmux workspaces that survive reboots.
 
-<a href="docs/demo.mp4"><img src="docs/demo.gif" alt="Demo: mtxsave init and open a project, split a pane and change directory, detach to save, stop the server with mtxsave kill, then mtxsave open restores the split and its directory" width="800"></a>
 
-<sub>Click for the video version.</sub>
+https://github.com/user-attachments/assets/857300fc-6e1e-4b83-aa06-57fe9f3d28c9
+
+
 
 Every project gets its own tmux server and its own snapshot. `mtxsave open NAME`
 reconnects to the project if it's running, restores its last snapshot if it
