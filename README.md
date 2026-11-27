@@ -1,26 +1,210 @@
 # work
 
-A Linux workspace manager built with C++20, tmuxinator, and tmux-resurrect.
-`work` gives each project its own tmux server and saved workspace. Opening a
-project reconnects to its running workspace, restores its snapshot, or creates
-its configured windows and panes.
+Per-project tmux workspaces that survive reboots.
+
+`work` gives every project its own tmux server and its own saved snapshot.
+`work open NAME` does whichever of these applies:
+
+1. **Reconnect** if the project's server is still running.
+2. **Restore** the last snapshot (windows, panes, working directories, and
+   optionally Vim/Neovim sessions) if the server is gone.
+3. **Create** the windows and panes from the project's configuration if
+   there is no snapshot yet.
+
+Detaching saves the project automatically, so closing the terminal or
+rebooting loses nothing. Each project runs on a separate tmux server, which
+means one project's snapshot never contains another project's sessions, and
+killing one project leaves the others alone.
+
+`work` is a small C++20 program built on
+[tmuxinator](https://github.com/tmuxinator/tmuxinator), which creates the
+layouts, and [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect),
+which saves and restores them.
 
 ## Requirements
 
-- Linux and a C++20 compiler.
-- Make, or CMake 3.20 or newer.
-- tmux, tmuxinator, Bash, and a tmux-resurrect checkout at runtime.
+- Linux
+- A C++20 compiler (GCC 11+ or Clang 14+) with Make, or CMake 3.20+
+- At runtime: `tmux`, `tmuxinator`, `bash`, and a tmux-resurrect checkout
 
-
-## Development and testing
-
-The application is implemented in C++20. The repository no longer contains a
-test suite or test build targets. The former Python integration and live smoke
-tests remain in git history at commit `1e2336f`.
-
-Build with `make -j`, or use CMake:
+Install the runtime dependencies. For example:
 
 ```sh
-cmake -S . -B build-cmake
-cmake --build build-cmake
+# Fedora
+sudo dnf install tmux rubygem-tmuxinator
+# Debian / Ubuntu
+sudo apt install tmux tmuxinator
+
+git clone https://github.com/tmux-plugins/tmux-resurrect ~/.tmux/plugins/tmux-resurrect
 ```
+
+`work` finds tmux-resurrect in `$XDG_CONFIG_HOME/tmux/plugins/tmux-resurrect`,
+`~/.tmux/plugins/tmux-resurrect`, or `~/.config/tmux/plugins/tmux-resurrect`.
+For any other location, set `WORK_RESURRECT_DIR`. You don't need to load the
+plugin in your own `tmux.conf`; `work` loads it into each project server.
+
+## Installation
+
+```sh
+git clone https://github.com/riccardoori11/MultiplexerSave.git
+cd MultiplexerSave
+make -j
+make install            # installs to ~/.local by default
+```
+
+`make install` installs `~/.local/bin/work` and the bash completion script.
+Use `make install PREFIX=/usr/local` (with `sudo`) for a system-wide install.
+
+With CMake instead:
+
+```sh
+cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cmake
+cmake --install build-cmake --prefix ~/.local
+```
+
+## Quick start
+
+```sh
+cd ~/code/myapp
+work init myapp            # uses the current directory as the project root
+$EDITOR "$(work config myapp)"
+work open myapp
+```
+
+Work as usual, then detach with `prefix d`. The project is saved. Later, even
+after a reboot:
+
+```sh
+work open myapp            # restores the saved workspace
+work                       # or just this: reopens the most recent project
+```
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `work` | Open the most recent project |
+| `work init NAME [--root DIR]` | Create a project configuration (root defaults to the current directory) |
+| `work open [NAME] [--no-attach] [--fresh]` | Reconnect, restore, or create, then attach |
+| `work save [NAME] [--quiet]` | Save a running project |
+| `work save --all [--quiet]` | Save every running project |
+| `work kill [NAME]` | Stop a project's server without saving |
+| `work delete NAME` | Delete a project configuration |
+| `work list` | List projects and whether each is `running`, `saved`, or `configured` |
+| `work config NAME` | Print the path of the project's configuration file |
+
+`--fresh` ignores the snapshot and builds the workspace from the configuration
+(it has no effect when the project is already running). `--no-attach` starts
+or restores the project in the background.
+
+When `NAME` is omitted inside a project, `work` uses that project, so
+`work save` or `prefix C-s` inside tmux saves the current workspace. Outside
+tmux it uses the most recently opened project.
+
+Project names are 1–48 letters, digits, underscores or hyphens, and must
+start with a letter or digit. Open projects from a regular terminal, not from
+inside another tmux session.
+
+## Project configuration
+
+Each project is a plain-text file in `~/.config/work/projects/NAME.work`:
+
+```ini
+# Values are literal; do not add quotes.
+root = ~/code/myapp
+editor_sessions = true
+resurrect_processes = htop tail
+
+[window code]
+pane = nvim
+
+[window server]
+layout = even-horizontal
+pane = npm run dev
+pane = npm test -- --watch
+
+[window shell]
+pane =
+```
+
+Global settings (before the first window):
+
+| Setting | Description |
+| --- | --- |
+| `root` | **Required.** Absolute path, or one starting with `~/`. All panes start here. |
+| `editor_sessions` | `true` (default) or `false`. When `true`, Vim and Neovim are restored from their session files (`Session.vim`, for example via [vim-obsession](https://github.com/tpope/vim-obsession)). |
+| `resurrect_processes` | Extra programs to restart on restore, in tmux-resurrect's [`@resurrect-processes` syntax](https://github.com/tmux-plugins/tmux-resurrect/blob/master/docs/restoring_programs.md). |
+
+Window settings (after `[window NAME]`):
+
+| Setting | Description |
+| --- | --- |
+| `pane` | **At least one required.** The command to run in a pane; leave it blank for a shell. Each extra `pane` line splits the window. |
+| `layout` | `main-vertical` (default), `main-horizontal`, `even-vertical`, `even-horizontal`, or `tiled`. |
+
+The configuration is only used to **create** a workspace. Once a project has a
+snapshot, `work open` restores the snapshot instead. Use `work open --fresh`
+after you change the configuration.
+
+Settings for every project's tmux server, such as key bindings or a status
+bar, go in `~/.config/work/tmux.conf`.
+
+## Saving
+
+A project is saved:
+
+- whenever a client detaches,
+- when you press `prefix C-s` inside the project,
+- when you run `work save`.
+
+A save is checked before it's accepted. If tmux-resurrect fails or writes an
+incomplete snapshot, the previous snapshot is kept.
+
+### Autosave with systemd (optional)
+
+`contrib/systemd/` has user units that save every running project every five
+minutes and when your session ends:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp contrib/systemd/* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now work-autosave.timer work-save-on-shutdown.service
+```
+
+The units expect `work` in `~/.local/bin`. Edit `ExecStart`/`ExecStop` if you
+installed it somewhere else.
+
+## Shell completion
+
+`make install` installs bash completion for commands and project names. To
+use it without installing, add this to `~/.bashrc`:
+
+```sh
+source /path/to/MultiplexerSave/completions/bash/work
+```
+
+## Files and environment
+
+| Path | Contents |
+| --- | --- |
+| `~/.config/work/projects/*.work` | Project configurations |
+| `~/.config/work/tmux.conf` | Optional shared tmux settings |
+| `~/.local/state/work/projects/NAME/` | Snapshots and generated tmux/tmuxinator files |
+
+| Variable | Effect |
+| --- | --- |
+| `WORK_CONFIG_HOME` | Overrides the configuration directory (default `$XDG_CONFIG_HOME/work`) |
+| `WORK_STATE_HOME` | Overrides the state directory (default `$XDG_STATE_HOME/work`). Must not contain whitespace, which tmux-resurrect doesn't support. |
+| `WORK_RESURRECT_DIR` | Location of the tmux-resurrect checkout |
+
+## Development
+
+There is no test suite at the moment. The former Python integration and smoke
+tests are in git history at commit `1e2336f`. Architecture diagrams are in
+`docs/architecture/`.
+
+## License
+
+[MIT](LICENSE)
