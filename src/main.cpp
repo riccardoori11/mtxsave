@@ -105,6 +105,32 @@ std::string save_command(const Paths& paths, const std::string& name, const fs::
            " MTXSAVE_RESURRECT_DIR=" + shell_quote(plugin.string()) + " " +
            shell_quote(own_executable()) + " save " + shell_quote(name) + " --quiet";
 }
+// This program as a shell command, keeping any mtxsave settings that are in effect.
+std::string own_command() {
+    std::string command = "env";
+    for (const char* variable : {"MTXSAVE_CONFIG_HOME", "MTXSAVE_STATE_HOME", "MTXSAVE_RESURRECT_DIR"})
+        if (const char* value = std::getenv(variable); value && *value)
+            command += std::string(" ") + variable + "=" + shell_quote(fs::absolute(value).string());
+    return command + " " + shell_quote(own_executable());
+}
+// Protects text from tmux format expansion, where # is special.
+std::string format_escape(const std::string& text) {
+    std::string result;
+    for (const char c : text) result += c == '#' ? "##" : std::string(1, c);
+    return result;
+}
+// The project whose tmux server this process runs in, if any.
+std::optional<std::string> enclosing_project() {
+    const char* value = std::getenv("TMUX");  // SOCKET,PID,SESSION
+    if (!value) return std::nullopt;
+    auto socket = std::string(value);
+    socket = socket.substr(socket.rfind('/') + 1);
+    socket = socket.substr(0, socket.find(','));
+    const std::string prefix = "mtxsave-";
+    if (!socket.starts_with(prefix) || !is_valid_name(socket.substr(prefix.size()))) return std::nullopt;
+    return socket.substr(prefix.size());
+}
+constexpr const char* menu_key = "C-p";
 void prepare_snapshot_directory(const Paths& paths, const std::string& name) {
     const auto snapshot_path = paths.snapshots(name).string();
     // Upstream resurrect currently uses unquoted file redirections for this path.
@@ -143,6 +169,14 @@ void configure_server(const Paths& paths, const Project& project, const fs::path
     const auto command = save_command(paths, name, plugin);
     tmux_check(name, {"set-hook", "-g", "client-detached", "run-shell -b " + tmux_quote(command)}, "Cannot configure saving on detach");
     tmux_check(name, {"bind-key", "C-s", "run-shell", command}, "Cannot configure save shortcut");
+    // Leave the key alone if the user's tmux.conf binds it.
+    const std::string menu_marker = " menu --client ";
+    const auto bound = tmux(name, {"list-keys", "-T", "prefix", menu_key}, OutputCapture::complete);
+    if (bound.exit_code != 0 || trim(bound.output).empty() || bound.output.find(menu_marker) != std::string::npos)
+        // run-shell drops stderr, and would add its own message for a failed command.
+        tmux_check(name, {"bind-key", menu_key, "run-shell", "-b",
+                          format_escape(own_command()) + menu_marker + "'#{client_name}' 2>&1 || true"},
+                   "Cannot configure project menu shortcut");
 }
 Environment plugin_environment(const std::string& name) {
     const auto context = tmux(name, {"display-message", "-p", "#{socket_path},#{pid},0"}, OutputCapture::complete);
@@ -563,8 +597,39 @@ void create_workspace(const Paths& paths, const Project& project) {
     }
     tmux_check(name, {"select-window", "-t", first_window}, "Cannot select the first window");
 }
+// Replaces this process with a tmux client, so switching between projects
+// doesn't leave a chain of waiting processes behind.
+[[noreturn]] void attach(const std::string& name) {
+    std::cout.flush();
+    ::unsetenv("TMUX");
+    ::unsetenv("TMUX_PANE");
+    auto args = tmux_args(name, {"attach-session"});
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    ::execvp(argv[0], argv.data());
+    throw std::runtime_error("Attaching failed: " + std::string(std::strerror(errno)));
+}
+// The shell command a client of project `from` runs in place of itself to show
+// project `to`. Opening there rather than here gives a new server the
+// environment of the terminal, not the one of a pane in another project.
+std::string switch_command(const std::string& from, const std::string& to, bool fresh) {
+    return "exec " + own_command() + " open " + to + (fresh ? " --fresh" : "") + " --return-to " + from;
+}
+// Moves the client this was run from to another project. Its detach hook saves
+// the project it leaves, which keeps running.
+void switch_project(const Paths& paths, const std::string& from, const std::string& to, bool fresh) {
+    if (from == to) { std::cout << "Already in " << to << "\n"; return; }
+    // Report what can be checked now, while the current project is still on screen.
+    (void)read_project(paths, to);
+    (void)require_plugin();
+    check(run({"tmux", "detach-client", "-E", switch_command(from, to, fresh)}), "Cannot switch to " + to);
+}
 void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh) {
     validate_name(name);
+    if (!no_attach) {
+        if (const auto from = enclosing_project()) { switch_project(paths, *from, name, fresh); return; }
+    }
     // Check before locking, which creates the state folder, so a typo leaves nothing behind.
     (void)existing_project_file(paths, name);
     {
@@ -575,7 +640,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
             if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
                 throw std::runtime_error("Opening interactively needs a terminal. Use --no-attach for headless startup.");
             if (const char* value = std::getenv("TMUX"); value && *value)
-                throw std::runtime_error("Open projects from a regular terminal to avoid nesting tmux servers. Saving works from inside tmux.");
+                throw std::runtime_error("This tmux server doesn't belong to mtxsave. Open projects from a regular terminal, or from inside another project.");
         }
         const auto plugin = require_plugin();
         prepare_config(paths, project);
@@ -615,10 +680,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
         }
         write_atomic(paths.state / "last-project", name + "\n");
     } // Release the lock before attaching: the detach hook needs it to save.
-    if (!no_attach) {
-        std::cout.flush();
-        check(tmux(name, {"attach-session"}, OutputCapture::inherit), "Attaching failed");
-    }
+    if (!no_attach) attach(name);
 }
 // Configured project names in sorted order. Files with invalid names are skipped,
 // with a warning unless `warn` is false.
@@ -665,13 +727,65 @@ void list_projects(const Paths& paths) {
         std::cout << "\n";
     }
 }
+// Shows a tmux menu of the other projects in the client the menu was asked for.
+void show_menu(const Paths& paths, std::string client) {
+    const auto current = enclosing_project();
+    if (!current) throw std::runtime_error("The project menu works inside a project. Open one with: mtxsave open NAME");
+    // TMUX and TMUX_PANE are kept, so tmux finds the client this was run from.
+    const auto query = [](const std::vector<std::string>& args) {
+        const auto result = run(args, OutputCapture::complete);
+        check(result, "Cannot find the terminal to show the menu in");
+        return trim(result.output);
+    };
+    if (client.empty()) client = query({"tmux", "display-message", "-p", "#{client_name}"});
+    // Not display-message -c CLIENT: tmux 3.2 rejects its argument.
+    int height = 0;
+    std::istringstream clients(query({"tmux", "list-clients", "-F", "#{client_height} #{client_name}"}));
+    for (std::string line; std::getline(clients, line);)
+        if (const auto space = line.find(' '); space != std::string::npos && line.substr(space + 1) == client)
+            height = std::atoi(line.c_str());
+    if (height == 0) throw std::runtime_error("No terminal is attached to show the menu in.");
+
+    struct Entry { std::string name, state; };
+    std::vector<Entry> entries;
+    std::size_t name_width = 0;
+    for (const auto& name : configured_projects(paths, false)) {
+        if (name == *current) continue;
+        entries.push_back({name, running(name) ? "running"
+                                 : fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured"});
+        name_width = std::max(name_width, name.size());
+    }
+    if (entries.empty()) throw std::runtime_error("There are no other projects. Create one with: mtxsave init NAME --root DIRECTORY");
+    std::stable_partition(entries.begin(), entries.end(), [](const Entry& entry) { return entry.state == "running"; });
+
+    // tmux doesn't scroll menus, and shows nothing at all when one doesn't fit.
+    const std::size_t lines = static_cast<std::size_t>(std::max(height, 5)) - 3;
+    std::size_t hidden = 0;
+    if (entries.size() > lines) {
+        hidden = entries.size() - (lines - 1);
+        entries.resize(lines - 1);
+    }
+    std::vector<std::string> args{"tmux", "display-menu", "-c", client, "-T", " " + *current + " ", "-x", "C", "-y", "C"};
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& [name, state] = entries[i];
+        // Name the terminal, as several can be attached to this project.
+        const auto command = "detach-client -t " + tmux_quote(client) + " -E " + tmux_quote(switch_command(*current, name, false));
+        args.insert(args.end(), {name + std::string(name_width - name.size() + 2, ' ') + state,
+                                 i < 9 ? std::to_string(i + 1) : "", format_escape(command)});
+    }
+    // A leading - makes the line unselectable.
+    if (hidden) args.insert(args.end(), {"-" + std::to_string(hidden) + " more: mtxsave open NAME", "", ""});
+    check(run(args), "Cannot show the project menu (it needs tmux 3.0 or newer)");
+}
 void help() {
     std::cout <<
         "mtxsave " << version << " — per-project tmux workspaces that survive reboots\n\n"
         "  mtxsave                               Open the most recent project\n"
         "  mtxsave init NAME [--root DIRECTORY]  Create a project configuration\n"
         "  mtxsave open [NAME] [--no-attach] [--fresh]\n"
-        "                                        Reconnect, restore, or create, then attach\n"
+        "                                        Reconnect, restore, or create, then attach.\n"
+        "                                        Inside a project, switch to another one\n"
+        "  mtxsave menu                          Pick a project to switch to (prefix C-p)\n"
         "  mtxsave save [NAME] [--quiet]         Save a running project\n"
         "  mtxsave save --all [--quiet]          Save every running project\n"
         "  mtxsave kill [NAME]                   Stop a project server without saving\n"
@@ -791,6 +905,13 @@ int main_impl(int argc, char** argv) {
         rename_project(paths, argv[2], argv[3]);
         return 0;
     }
+    if (command == "menu") {
+        // --client is for the key binding, which runs outside any pane.
+        const bool with_client = argc == 4 && std::string(argv[2]) == "--client";
+        if (argc != 2 && !with_client) throw std::runtime_error("Usage: mtxsave menu");
+        show_menu(paths, with_client ? argv[3] : "");
+        return 0;
+    }
     if (command == "init") {
         if (argc < 3) throw std::runtime_error("Usage: mtxsave init NAME [--root DIRECTORY]");
         const std::string name(argv[2]);
@@ -812,12 +933,14 @@ int main_impl(int argc, char** argv) {
         return 0;
     }
     if (command == "open" || command == "save" || command == "kill") {
-        std::optional<std::string> name;
+        std::optional<std::string> name, return_to;
         bool no_attach = false, fresh = false, quiet = false, all = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--no-attach" && command == "open") no_attach = true;
             else if (arg == "--fresh" && command == "open") fresh = true;
+            // Internal: the project to go back to when switching fails.
+            else if (arg == "--return-to" && command == "open" && i + 1 < argc) return_to = argv[++i];
             else if (arg == "--quiet" && command == "save") quiet = true;
             else if (arg == "--all" && command == "save") all = true;
             else if (arg.starts_with("-")) throw std::runtime_error("Unknown option: " + arg);
@@ -830,7 +953,16 @@ int main_impl(int argc, char** argv) {
         }
         if (!name) name = current_project(paths);
         validate_name(*name);
-        if (command == "open") open_project(paths, *name, no_attach, fresh);
+        if (command == "open") {
+            try { open_project(paths, *name, no_attach, fresh); }
+            catch (const std::exception& error) {
+                if (!return_to || !is_valid_name(*return_to) || !running(*return_to)) throw;
+                std::cerr << "mtxsave: " << error.what() << "\nPress Enter to go back to " << *return_to << "." << std::flush;
+                std::string ignored;
+                std::getline(std::cin, ignored);
+                attach(*return_to);
+            }
+        }
         else if (command == "save") save_project(paths, *name, quiet);
         else kill_project(paths, *name);
         return 0;

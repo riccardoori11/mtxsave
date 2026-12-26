@@ -43,7 +43,7 @@ _mtxsave() {
         if [[ $cur == -* ]]; then
             _mtxsave_add_matches "$cur" --help --version
         else
-            _mtxsave_add_matches "$cur" open save kill init rename delete list config help
+            _mtxsave_add_matches "$cur" open menu save kill init rename delete list config help
         fi
         return 0
     fi

@@ -29,6 +29,7 @@ _mtxsave() {
     local -a commands
     commands=(
         'open:reconnect, restore, or create a project, then attach'
+        'menu:pick a project to switch to, from inside one'
         'save:save a running project'
         'kill:stop a project server without saving'
         'init:create a project configuration'

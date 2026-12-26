@@ -42,12 +42,28 @@ mtxsave open myapp
 Detach with `prefix d` and the project is saved. `mtxsave open myapp`, or just
 `mtxsave` for the most recent project, brings it back, even after a reboot.
 
+## Switching projects
+
+Inside a project, press `prefix C-p` for a menu of your other projects, or run
+`mtxsave open NAME`. Your terminal moves to that project, and the one you leave
+is saved and keeps running.
+
+To use another key, add this to `~/.config/mtxsave/tmux.conf`:
+
+```tmux
+bind g run-shell -b 'mtxsave menu 2>&1'
+```
+
+mtxsave leaves `prefix C-p` alone if you bind it yourself. The menu needs tmux
+3.0 or newer.
+
 ## Commands
 
 | Command | Description |
 | --- | --- |
 | `mtxsave open [NAME] [--fresh] [--no-attach]` | Reconnect, restore, or create, then attach |
 | `mtxsave` | Open the most recent project |
+| `mtxsave menu` | Pick a project to switch to, from inside one |
 | `mtxsave init NAME [--root DIR]` | Create a project |
 | `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
 | `mtxsave kill [NAME]` | Stop a project without saving |
