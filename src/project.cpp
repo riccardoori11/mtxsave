@@ -146,6 +146,9 @@ Project read_project(const Paths& paths, const std::string& name) {
             } else if (key == "editor_sessions") {
                 if (value != "true" && value != "false") fail("editor_sessions must be true or false.");
                 result.editor_sessions = value == "true";
+            } else if (key == "claude_sessions") {
+                if (value != "true" && value != "false") fail("claude_sessions must be true or false.");
+                result.claude_sessions = value == "true";
             } else if (key == "terminal_output") {
                 if (value != "true" && value != "false") fail("terminal_output must be true or false.");
                 result.terminal_output = value == "true";
@@ -178,6 +181,8 @@ std::string project_template(const fs::path& root, const std::string& windows) {
            "editor_sessions = true\n"
            "# What was on screen is saved too, in files only you can read. To turn that off:\n"
            "# terminal_output = false\n"
+           "# Don't reopen Claude Code conversations:\n"
+           "# claude_sessions = false\n"
            "# Optional: use resurrect's process matching syntax for additional programs.\n"
            "# resurrect_processes = nvim vim tail\n"
            "# Optional: commands to run in the root when the project starts and stops.\n"

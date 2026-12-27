@@ -316,8 +316,10 @@ void configure_server(const Paths& paths, const Project& project, const fs::path
     }
     // mtxsave saves terminal output itself, and turns this on only to restore it.
     tmux_check(name, {"set-option", "-g", capture_option, "off"}, "Cannot configure saving of terminal output");
-    if (!project.resurrect_processes.empty())
-        tmux_check(name, {"set-option", "-g", "@resurrect-processes", project.resurrect_processes}, "Cannot configure restored programs");
+    auto programs = project.resurrect_processes;
+    if (project.claude_sessions && programs != ":all:" && programs != "false") programs += programs.empty() ? "claude" : " claude";
+    if (!programs.empty())
+        tmux_check(name, {"set-option", "-g", "@resurrect-processes", programs}, "Cannot configure restored programs");
     else (void)tmux(name, {"set-option", "-gu", "@resurrect-processes"});
     tmux_check(name, {"run-shell", "bash " + shell_quote((plugin / "resurrect.tmux").string())}, "Cannot load tmux-resurrect");
     const auto command = save_command(paths, name, plugin);
@@ -364,6 +366,61 @@ std::string quote_if_needed(const std::string& argument) {
     });
     return plain ? argument : shell_quote(argument);
 }
+// How to get back to the conversation that a Claude Code process has open, or
+// nothing if this isn't one. Claude Code describes each running process in
+// sessions/PID.json. Prompts given as arguments are left out, so that they
+// aren't sent again; only options that are known to be safe are kept.
+std::optional<std::string> claude_command(pid_t pid, const std::vector<std::string>& arguments) {
+    const fs::path process = "/proc/" + std::to_string(pid);
+    try {
+        fs::path folder;
+        std::string home;
+        std::istringstream environment(read_file(process / "environ"));
+        for (std::string line; std::getline(environment, line, '\0');) {
+            if (line.starts_with("CLAUDE_CONFIG_DIR=")) folder = line.substr(18);
+            else if (line.starts_with("HOME=")) home = line.substr(5);
+        }
+        if (folder.empty()) folder = fs::path(home) / ".claude";
+        const auto file = folder / "sessions" / (std::to_string(pid) + ".json");
+        if (!fs::is_regular_file(file)) return std::nullopt;
+        const auto description = read_file(file);
+        const auto value_of = [&](const std::string& key) -> std::string {
+            const auto at = description.find('"' + key + '"');
+            if (at == std::string::npos) return "";
+            const auto start = description.find('"', description.find(':', at + key.size() + 2));
+            if (start == std::string::npos) return "";
+            return description.substr(start + 1, description.find('"', start + 1) - start - 1);
+        };
+        // The file may be left from an older process with the same number.
+        const auto status = read_file(process / "stat");
+        std::istringstream fields(status.substr(status.rfind(')') + 1));
+        std::string started;
+        for (int i = 0; i < 20; ++i) fields >> started;
+        if (value_of("procStart") != started) return std::nullopt;
+        const auto session = value_of("sessionId");
+        if (session.size() != 36 || session.find_first_not_of("0123456789abcdefABCDEF-") != std::string::npos) return std::nullopt;
+
+        // Answers one prompt and exits, so there is nothing to go back to.
+        for (const auto& argument : arguments) if (argument == "-p" || argument == "--print") return std::nullopt;
+        std::string command = "claude";
+        const std::set<std::string> flags{"--dangerously-skip-permissions", "--verbose", "--ide"};
+        const std::set<std::string> with_value{"--model", "--permission-mode", "--effort", "--agent", "--settings"};
+        for (std::size_t i = 1; i < arguments.size() && arguments[i] != "--"; ++i) {
+            const auto& argument = arguments[i];
+            if (flags.contains(argument) || with_value.contains(argument.substr(0, argument.find('=')))) {
+                const bool separate = with_value.contains(argument);
+                if (separate && i + 1 >= arguments.size()) break;
+                command += " " + quote_if_needed(argument) + (separate ? " " + quote_if_needed(arguments[++i]) : "");
+            }
+        }
+        if (command.find_first_of("\n\t") != std::string::npos) command = "claude";
+        // There is nothing to go back to until something has been said.
+        std::error_code error;
+        for (const auto& project : fs::directory_iterator(folder / "projects", error))
+            if (fs::is_regular_file(project.path() / (session + ".jsonl"), error)) return command + " --resume " + session;
+        return "claude";
+    } catch (const std::exception&) { return std::nullopt; }
+}
 // The command in the foreground of the terminal of a pane's first process, or an
 // empty one for a waiting shell. Nothing if the system can't tell.
 std::optional<std::string> foreground_command(const std::string& pane_pid) {
@@ -381,9 +438,11 @@ std::optional<std::string> foreground_command(const std::string& pane_pid) {
     } catch (const std::exception&) { return std::nullopt; }
     if (arguments.empty()) return std::nullopt;
     if (leader == ::getpid()) return "";  // This very command.
+    if (const auto command = claude_command(leader, arguments)) return command;
     const std::set<std::string> shells{"bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh"};
     auto program = fs::path(arguments.front()).filename().string();
     if (program.starts_with("-")) program.erase(0, 1);
+    if (program == "claude") return "";  // Without knowing its conversation, this could repeat a prompt.
     if (shells.contains(program)) {
         bool waiting = true;
         for (std::size_t i = 1; waiting && i < arguments.size(); ++i) {
@@ -497,9 +556,18 @@ SnapshotSize prepare_restore(const Paths& paths, const std::string& name) {
     SnapshotSize size;
     std::map<std::string, int> panes;
     std::istringstream input(text);
-    std::ostringstream escaped;
+    std::ostringstream escaped, plain;
+    // Versions before 0.13.0 saved Claude Code with any prompt it was given,
+    // which must not be sent again.
+    const auto safe = [](const std::string& command) {
+        const std::string resume = " --resume ";
+        return !command.starts_with("claude ") || (command.size() > resume.size() + 36 && command.compare(command.size() - 36 - resume.size(), resume.size(), resume) == 0);
+    };
     for (std::string line; std::getline(input, line);) {
         auto fields = split_tabs(line);
+        if (fields[0] == "pane" && fields.size() >= 11 && !safe(fields[10].substr(std::min<std::size_t>(1, fields[10].size())))) fields[10] = ":";
+        for (std::size_t i = 0; i < fields.size(); ++i) plain << (i ? "\t" : "") << fields[i];
+        plain << '\n';
         if (fields[0] == "pane" && fields.size() >= 11) {  // Read twice by the plugin.
             for (const std::size_t i : {6, 7}) fields[i] = backslashes(format_escape(fields[i]), 4);
             // Panes are first split one below the other, each with a line in between.
@@ -517,7 +585,7 @@ SnapshotSize prepare_restore(const Paths& paths, const std::string& name) {
         escaped << '\n';
     }
     write_atomic(directory / "last", escaped.str());
-    write_atomic(directory / "plain", text);
+    write_atomic(directory / "plain", plain.str());
     return size;
 }
 void restore_selection(const std::string& name, const fs::path& last) {
@@ -1780,6 +1848,8 @@ void adopt_session(const Paths& paths, std::string name) {
                          << "\t:" << pane.full_command << '\n';
                 // Panes start in the project's root.
                 auto command = pane.full_command;
+                // --fresh starts a new conversation.
+                if (const auto resume = command.find(" --resume "); command.starts_with("claude") && resume != std::string::npos) command.resize(resume);
                 if (pane.directory != root.string()) {
                     const auto relative = pane.directory.starts_with(root.string() + "/") ? pane.directory.substr(root.string().size() + 1) : pane.directory;
                     command = "cd " + quote_if_needed(relative.starts_with("-") ? "./" + relative : relative) + (command.empty() ? "" : " && " + command);

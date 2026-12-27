@@ -74,6 +74,8 @@ root = ~/code/myapp
 editor_sessions = true
 # Bring back what was on screen (default: true).
 terminal_output = true
+# Reopen Claude Code conversations (default: true).
+claude_sessions = true
 # Extra programs to restart on restore.
 resurrect_processes = htop
 # Commands to run in the root when the project starts and when it stops.
@@ -149,6 +151,16 @@ For Claude Code, set `"preferredNotifChannel": "terminal_bell"` in
 In `~/.config/mtxsave/tmux.conf` you can move alerts, which normally go at the
 start of `status-right`, by placing `#{@mtxsave_alerts}` in `status-right`
 yourself, or turn them off with `set -g bell-action none`.
+
+### Claude Code conversations
+
+Panes that were running Claude Code reopen the same conversation when a project is
+restored, each its own, with options such as `--model`. It waits for you: nothing
+is sent. A prompt given on the command line isn't repeated. Turn this off with
+`claude_sessions = false`.
+
+This uses files that Claude Code keeps in `~/.claude/sessions`. If a future
+version changes them, those panes open as a shell.
 
 ## Saving
 
