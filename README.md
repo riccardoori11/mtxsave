@@ -41,6 +41,7 @@ and press `prefix L` inside one to jump back to the project before it.
 | `mtxsave open [NAME]` | Open a project, or switch to it |
 | `mtxsave new` | Create a project step by step |
 | `mtxsave adopt` | Turn the tmux session you're in into a project |
+| `mtxsave branch BRANCH` | Open a git branch in its own workspace |
 | `mtxsave list` | List projects |
 | `mtxsave save [NAME]` | Save now (`prefix C-s`) |
 | `mtxsave stop [NAME]` | Save, then shut it down |

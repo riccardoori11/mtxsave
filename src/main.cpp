@@ -1010,7 +1010,23 @@ bool stop_from_terminal(const std::string& name, const std::string& arguments) {
 }
 // Deletes a stopped project's configuration and its saved state (snapshots and
 // generated files). Also cleans up state left behind without a configuration.
-void delete_project(const Paths& paths, const std::string& name) {
+// Branch workspaces are ordinary projects whose root is in a git worktree. This
+// record in the state folder says which branch, and of which project.
+struct BranchRecord { std::string parent, branch, worktree; };
+fs::path branch_file(const Paths& paths, const std::string& name) { return paths.project_state(name) / "branch"; }
+std::optional<BranchRecord> read_branch_record(const Paths& paths, const std::string& name) {
+    if (!fs::is_regular_file(branch_file(paths, name))) return std::nullopt;
+    std::istringstream input(read_file(branch_file(paths, name)));
+    BranchRecord record;
+    if (!std::getline(input, record.parent) || !std::getline(input, record.branch) || !std::getline(input, record.worktree)) return std::nullopt;
+    return record;
+}
+ProcessResult git(const fs::path& directory, std::vector<std::string> args, OutputCapture capture = OutputCapture::complete) {
+    args.insert(args.begin(), {"git", "-C", directory.string()});
+    const UserUmask restored;  // Git creates the user's files.
+    return run(args, capture, {{"GIT_DIR", std::nullopt}, {"GIT_WORK_TREE", std::nullopt}, {"GIT_INDEX_FILE", std::nullopt}});
+}
+void delete_project(const Paths& paths, const std::string& name, bool with_worktree = false) {
     validate_name(name);
     const auto file = paths.project(name);
     const auto state = paths.project_state(name);
@@ -1021,6 +1037,14 @@ void delete_project(const Paths& paths, const std::string& name) {
     // A running server would write a new snapshot when a client detaches.
     if (executable("tmux") && running(name))
         throw std::runtime_error("Project '" + name + "' is running. Stop it first with: mtxsave stop " + name);
+    const auto branch = read_branch_record(paths, name);
+    if (with_worktree) {
+        if (!branch) throw std::runtime_error("'" + name + "' is not a branch workspace. Nothing was deleted.");
+        // Without --force, git keeps a worktree that has changes or untracked files.
+        if (fs::is_directory(branch->worktree))
+            if (const auto result = git(branch->worktree, {"worktree", "remove", branch->worktree}); result.exit_code != 0)
+                throw std::runtime_error("Nothing was deleted, because git kept the worktree:\n" + trim(result.output));
+    }
     if (fs::exists(fs::symlink_status(file)) && !fs::remove(file))
         throw std::runtime_error("Cannot delete project configuration: " + file.string());
     for (const auto& entry : fs::directory_iterator(state))
@@ -1034,6 +1058,10 @@ void delete_project(const Paths& paths, const std::string& name) {
     fs::remove(state / "lock", ignored);
     fs::remove(state, ignored);
     std::cout << "Deleted " << name << " and its snapshots\n";
+    if (branch && with_worktree) std::cout << "Removed the worktree " << branch->worktree << ". The branch " << branch->branch << " still exists.\n";
+    else if (branch && fs::is_directory(branch->worktree))
+        std::cout << "Its files are still in " << branch->worktree << "\nTo remove them too: git -C " << shell_quote(branch->worktree)
+                  << " worktree remove " << shell_quote(branch->worktree) << "\n";
 }
 // The tmux session is named after the project when it is created. Rename it
 // in the snapshot the next open restores, so tmux shows the new name. Sessions
@@ -1440,6 +1468,79 @@ std::string name_from(const std::string& text) {
     }
     name = name.substr(0, 48);
     while (!name.empty() && name.back() == '-') name.pop_back();
+    return name;
+}
+// The project for a branch of `parent`, created with its worktree if necessary.
+std::string branch_workspace(const Paths& paths, std::string parent, const std::string& branch) {
+    if (!executable("git")) throw std::runtime_error("Branch workspaces need git.");
+    validate_name(parent);
+    const auto start = read_project(paths, parent);  // New branches start from its commit.
+    // A branch of a branch workspace belongs to the project that one is from.
+    if (const auto record = read_branch_record(paths, parent); record && fs::is_regular_file(paths.project(record->parent))) parent = record->parent;
+    const auto ask_git = [&](std::vector<std::string> args, const std::string& context) {
+        const auto result = git(start.root, std::move(args));
+        check(result, context);
+        auto text = result.output;
+        while (!text.empty() && text.back() == '\n') text.pop_back();
+        return text;
+    };
+    if (branch.empty() || branch.front() == '-' || git(start.root, {"check-ref-format", "--branch", branch}).exit_code != 0)
+        throw std::runtime_error("Not a valid branch name: " + branch);
+    const fs::path top = ask_git({"rev-parse", "--show-toplevel"}, start.root.string() + " is not in a git repository");
+    const auto prefix = ask_git({"rev-parse", "--show-prefix"}, "Cannot find the project's place in its repository");
+    const auto name = name_from(parent + "-" + branch);
+
+    if (fs::is_regular_file(paths.project(name))) {
+        const auto record = read_branch_record(paths, name);
+        if (!record || record->branch != branch)
+            throw std::runtime_error("The name for this workspace is taken: " + name + (record ? " is for the branch " + record->branch : " is another project") + ".");
+        if (fs::is_directory(record->worktree)) return name;
+    }
+    // Use the worktree the branch is checked out in, if there is one.
+    fs::path worktree, main_worktree;
+    bool registered = false;
+    std::istringstream list(ask_git({"worktree", "list", "--porcelain"}, "Cannot list git worktrees"));
+    fs::path listed;
+    for (std::string line; std::getline(list, line);) {
+        if (line.starts_with("worktree ")) {
+            listed = line.substr(9);
+            if (main_worktree.empty()) main_worktree = listed;
+        } else if (line == "branch refs/heads/" + branch) { worktree = listed; registered = true; }
+    }
+    if (registered && worktree == main_worktree)
+        throw std::runtime_error("The branch " + branch + " is already checked out in " + worktree.string() + ".");
+    if (!registered) worktree = main_worktree.parent_path() / name_from(main_worktree.filename().string() + "-" + branch);
+    if (!fs::is_directory(worktree) || !registered) {
+        std::vector<std::string> args{"worktree", "add"};
+        if (registered) args.push_back("--force");  // Its folder was removed without telling git.
+        const bool exists = git(start.root, {"show-ref", "--verify", "--quiet", "refs/heads/" + branch}).exit_code == 0 ||
+                            !trim(git(start.root, {"for-each-ref", "refs/remotes/*/" + branch}).output).empty();
+        if (exists) args.insert(args.end(), {worktree.string(), branch});  // Git finds a remote one by itself.
+        else args.insert(args.end(), {"-b", branch, worktree.string()});
+        check(git(start.root, args, OutputCapture::inherit), "Cannot create the worktree " + worktree.string());
+    }
+    const auto root = (worktree / prefix).lexically_normal();
+    if (!fs::is_directory(root)) throw std::runtime_error("The branch " + branch + " doesn't have the folder " + prefix + ". Its worktree is in " + worktree.string());
+
+    ProjectLock lock(paths, name);
+    write_atomic(branch_file(paths, name), parent + "\n" + branch + "\n" + worktree.string() + "\n");
+    if (fs::is_regular_file(paths.project(name))) return name;
+    // The same configuration as the project, in the other folder.
+    std::istringstream input(read_file(paths.project(parent)));
+    std::ostringstream configuration;
+    bool replaced = false;
+    for (std::string line; std::getline(input, line);) {
+        const auto equal = line.find('=');
+        if (!replaced && equal != std::string::npos && trim(line.substr(0, equal)) == "root") {
+            auto text = root.string();
+            if (text.size() > 1 && text.back() == '/') text.pop_back();
+            line = "root = " + text;
+            replaced = true;
+        }
+        configuration << line << '\n';
+    }
+    write_atomic(paths.project(name), configuration.str());
+    std::cout << "Created " << name << " for the branch " << branch << " in " << worktree.string() << "\n";
     return name;
 }
 // Creates a project from the ordinary tmux session this runs in: a snapshot in
@@ -1887,6 +1988,7 @@ void help() {
         "  mtxsave new                           Create a project step by step, then open it\n"
         "  mtxsave init NAME [--root DIRECTORY]  Create a project configuration\n"
         "  mtxsave adopt [NAME]                  Create a project from the tmux session you're in\n"
+        "  mtxsave branch BRANCH [PROJECT]       Open a git branch in a workspace of its own\n"
         "  mtxsave open [NAME] [--no-attach] [--fresh]\n"
         "                                        Reconnect, restore, or create, then attach.\n"
         "                                        Inside a project, switch to another one\n"
@@ -1897,7 +1999,8 @@ void help() {
         "  mtxsave stop [NAME | --all]           Save a project, then stop it\n"
         "  mtxsave kill [NAME]                   Stop a project server without saving\n"
         "  mtxsave rename OLD NEW                Rename a stopped project\n"
-        "  mtxsave delete NAME                   Delete a stopped project and its snapshots\n"
+        "  mtxsave delete NAME [--worktree]      Delete a stopped project and its snapshots,\n"
+        "                                        and the worktree of a branch workspace\n"
         "  mtxsave list                          List projects and their state\n"
         "  mtxsave config NAME                   Print the editable configuration path\n"
         "  mtxsave --help                        Show this help\n"
@@ -2003,8 +2106,9 @@ int main_impl(int argc, char** argv) {
         std::cout << existing_project_file(paths, argv[2]).string() << "\n"; return 0;
     }
     if (command == "delete") {
-        if (argc != 3) throw std::runtime_error("Usage: mtxsave delete NAME");
-        delete_project(paths, argv[2]);
+        const bool with_worktree = argc == 4 && std::string(argv[3]) == "--worktree";
+        if (argc != 3 && !with_worktree) throw std::runtime_error("Usage: mtxsave delete NAME [--worktree]");
+        delete_project(paths, argv[2], with_worktree);
         return 0;
     }
     if (command == "rename") {
@@ -2029,6 +2133,11 @@ int main_impl(int argc, char** argv) {
         const bool with_client = argc == 4 && std::string(argv[2]) == "--client";
         if (argc != 2 && !with_client) throw std::runtime_error("Usage: mtxsave new");
         new_project(paths, with_client ? argv[3] : "");
+        return 0;
+    }
+    if (command == "branch") {
+        if (argc < 3 || argc > 4) throw std::runtime_error("Usage: mtxsave branch BRANCH [PROJECT]");
+        open_project(paths, branch_workspace(paths, argc == 4 ? argv[3] : current_project(paths), argv[2]), false, false);
         return 0;
     }
     if (command == "adopt") {
@@ -2075,6 +2184,9 @@ int main_impl(int argc, char** argv) {
         }
         if (!name) name = current_project(paths);
         if (*name == "-") name = previous_project(paths, client);
+        // PROJECT@BRANCH, or @BRANCH for the current project.
+        if (const auto at = name->find('@'); at != std::string::npos && command == "open")
+            name = branch_workspace(paths, at == 0 ? current_project(paths) : name->substr(0, at), name->substr(at + 1));
         validate_name(*name);
         if (command == "open") {
             try { open_project(paths, *name, no_attach, fresh, client, return_to.value_or("")); }

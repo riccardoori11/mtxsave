@@ -19,12 +19,13 @@
 | `mtxsave new` | Create a project step by step, then open it |
 | `mtxsave init NAME [--root DIR]` | Create a project in the current directory, or in `DIR` |
 | `mtxsave adopt [NAME]` | Create a project from the ordinary tmux session you're in |
+| `mtxsave branch BRANCH [PROJECT]` | Open a git branch in a workspace of its own |
 | `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
 | `mtxsave open -` | Go back to the previous project |
 | `mtxsave stop [NAME \| --all]` | Save a project, then stop it; if saving fails, it keeps running |
 | `mtxsave kill [NAME]` | Stop a project without saving |
 | `mtxsave rename OLD NEW` | Rename a stopped project |
-| `mtxsave delete NAME` | Delete a stopped project and its snapshots |
+| `mtxsave delete NAME [--worktree]` | Delete a stopped project and its snapshots; `--worktree` also removes the folder of a branch workspace |
 | `mtxsave list` | Show each project as `running`, `saved`, or `configured` |
 | `mtxsave config NAME` | Print the path of a project's configuration |
 
@@ -42,6 +43,23 @@ close your editors there, detach, and run `mtxsave open NAME`.
 Editors are reopened. The commands that were running are also written to the
 project's configuration, for `mtxsave open NAME --fresh`. Check that file before
 sharing it, as commands can contain passwords.
+
+### Branch workspaces
+
+`mtxsave branch fix-login`, inside the project `myapp`, creates the project
+`myapp-fix-login` and opens it. It has a [git worktree](https://git-scm.com/docs/git-worktree)
+next to the original folder, so both branches stay checked out, each with its own
+panes. `mtxsave open myapp@fix-login` does the same from anywhere.
+
+- A branch that doesn't exist yet is created from the current commit of the
+  project you're in. An existing local or remote one is checked out.
+- The configuration is copied from the original project. Two workspaces that use
+  the same port will clash.
+- A worktree only has files that are in git. Copy what else you need, such as
+  `.env`, or have `on_start` do it.
+- `mtxsave delete myapp-fix-login` keeps the files. With `--worktree` it removes
+  them too, unless there are changes or untracked files. Files that git ignores
+  are removed with it. The branch is always kept.
 
 ## Project configuration
 

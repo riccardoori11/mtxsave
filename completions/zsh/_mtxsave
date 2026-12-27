@@ -36,6 +36,7 @@ _mtxsave() {
         'new:create a project step by step, then open it'
         'init:create a project configuration'
         'adopt:create a project from this tmux session'
+        'branch:open a git branch in a workspace of its own'
         'rename:rename a stopped project'
         'delete:delete a project configuration'
         'list:list projects and their state'

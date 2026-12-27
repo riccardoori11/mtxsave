@@ -29,7 +29,7 @@ function __mtxsave_wants_project
     return 0
 end
 
-set -l commands open menu save stop kill new init adopt rename delete list config help
+set -l commands open menu save stop kill new init adopt branch rename delete list config help
 
 complete -c mtxsave -f
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -l help -d 'Show help'
@@ -42,6 +42,7 @@ complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a kill -d 'S
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a new -d 'Create a project step by step, then open it'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a init -d 'Create a project configuration'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a adopt -d 'Create a project from this tmux session'
+complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a branch -d 'Open a git branch in a workspace of its own'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a rename -d 'Rename a stopped project'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a delete -d 'Delete a project configuration'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a list -d 'List projects and their state'
