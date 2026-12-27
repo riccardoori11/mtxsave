@@ -3,7 +3,9 @@
 Per-project tmux workspaces that survive reboots.
 
 
-https://github.com/user-attachments/assets/857300fc-6e1e-4b83-aa06-57fe9f3d28c9
+
+https://github.com/user-attachments/assets/3d83cf8d-6ef2-4589-9510-1d99de7e6651
+
 
 
 
