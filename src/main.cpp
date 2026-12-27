@@ -213,6 +213,11 @@ std::string format_escape(const std::string& text) {
     }
     return result;
 }
+// An argument that ends with ; would end the tmux command there.
+std::string argument_escape(std::string argument) {
+    if (argument.ends_with(';')) argument.insert(argument.size() - 1, "\\");
+    return argument;
+}
 // The project whose tmux server this process runs in, if any.
 std::optional<std::string> enclosing_project() {
     const char* value = std::getenv("TMUX");  // SOCKET,PID,SESSION
@@ -700,7 +705,7 @@ Restoring prepare_restore(const Paths& paths, const std::string& name) {
         for (std::size_t i = 0; i < fields.size(); ++i) plain << (i ? "\t" : "") << fields[i];
         plain << '\n';
         if (fields.size() >= 2 && (fields[0] == "pane" || fields[0] == "window") && !fields[1].empty() &&
-            (fields[1] == "0" || fields[1].find_first_of("#\\") != std::string::npos || std::string("$@%=").find(fields[1].front()) != std::string::npos))
+            (fields[1] == "0" || fields[1].ends_with(';') || fields[1].find_first_of("#\\") != std::string::npos || std::string("$@%=").find(fields[1].front()) != std::string::npos))
             fields[1] = size.stand_ins.try_emplace(fields[1], "mtxsave-restoring-" + std::to_string(size.stand_ins.size())).first->second;
         if (fields[0] == "pane" && fields.size() >= 11) {  // Read twice by the plugin.
             size.pane_base = std::min(size.pane_base, std::atoi(fields[5].c_str()));
@@ -1032,7 +1037,7 @@ bool restore_directly(const Paths& paths, const std::string& name, const fs::pat
     const auto add = [&](std::vector<std::string> command) {
         std::size_t size = 2;
         for (auto& argument : command) {
-            if (argument.ends_with(';')) argument.insert(argument.size() - 1, "\\");  // Or tmux would end the command there.
+            argument = argument_escape(argument);
             size += argument.size() + 1;
         }
         if (length + size > 12000 && length > 0) { commands.emplace_back(); length = 0; }
@@ -1047,7 +1052,7 @@ bool restore_directly(const Paths& paths, const std::string& name, const fs::pat
         const auto fields = split_tabs(line);
         if (fields[0] == "grouped_session") return false;
         if (fields[0] != "pane" && fields[0] != "window") continue;
-        if (fields.size() < (fields[0] == "pane" ? 11U : 8U) || fields[3].empty()) return false;
+        if (fields.size() < (fields[0] == "pane" ? 11U : 8U) || fields[fields[0] == "pane" ? 7 : 3].empty()) return false;
         const auto stand_in = stand_ins.find(fields[1]);
         const auto session = stand_in == stand_ins.end() ? fields[1] : stand_in->second;
         const auto window = "=" + session + ":" + fields[2];
@@ -1076,7 +1081,7 @@ bool restore_directly(const Paths& paths, const std::string& name, const fs::pat
     const auto environment = plugin_environment(name);
     for (const auto& command : commands) {
         if (tmux(name, command).exit_code == 0) continue;
-        for (const auto& session : sessions) (void)tmux(name, {"kill-session", "-t", "=" + session});
+        for (const auto& session : sessions) (void)tmux(name, {"kill-session", "-t", argument_escape("=" + session)});
         std::error_code ignored;
         fs::remove(replay / "done", ignored);
         return false;
@@ -1095,7 +1100,7 @@ bool restore_directly(const Paths& paths, const std::string& name, const fs::pat
             "done 3< \"$2\"; wait", "bash", (plugin / "scripts").string(), list.string()}, OutputCapture::diagnostic, environment), "Starting the saved programs failed");
     }
     for (const auto& [session, stand_in] : stand_ins)
-        tmux_check(name, {"rename-session", "-t", "=" + stand_in, "--", format_escape(without_escapes(session))}, "Cannot restore a session's name");
+        tmux_check(name, {"rename-session", "-t", "=" + stand_in, "--", argument_escape(format_escape(without_escapes(session)))}, "Cannot restore a session's name");
     return true;
 }
 // Fills a new server from the snapshot.
@@ -1108,7 +1113,7 @@ void restore_snapshot(const Paths& paths, const Project& project, const fs::path
     auto hook = "cleanup_restored_pane_contents() { :; }; mv -f " + shell_quote((directory / "plain").string()) + " " +
                 shell_quote((directory / "last").string()) + "; ";
     for (const auto& [session, stand_in] : size.stand_ins)
-        hook += "tmux rename-session -t =" + stand_in + " " + shell_quote(format_escape(without_escapes(session))) + "; ";
+        hook += "tmux rename-session -t =" + stand_in + " " + shell_quote(argument_escape(format_escape(without_escapes(session)))) + "; ";
     hook += user_hook;
     // Panes are found by their numbers, so count from where the saved ones did until they are all back.
     if (size.pane_base <= 1)
