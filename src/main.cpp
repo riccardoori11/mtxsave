@@ -108,6 +108,27 @@ void tmux_check(const std::string& name, std::vector<std::string> args, const st
     check(tmux(name, std::move(args)), context);
 }
 bool running(const std::string& name) { return tmux(name, {"has-session"}).exit_code == 0; }
+// Whether it is worth asking tmux about a project: false if nothing listens on
+// its socket. Much cheaper than starting tmux, for going through all projects.
+// Before changing or deleting anything, use running instead.
+bool may_be_running(const std::string& name) {
+    std::error_code error;
+    fs::path folder;
+    if (const char* value = std::getenv("TMUX_TMPDIR"); value && *value) folder = fs::canonical(value, error);
+    if (folder.empty()) folder = "/tmp";
+    folder /= "tmux-" + std::to_string(::getuid());
+    const auto path = (folder / ("mtxsave-" + name)).string();
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (!fs::is_directory(folder, error) || path.size() >= sizeof address.sun_path) return true;  // Let tmux decide.
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return true;
+    const bool refused = ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) < 0 &&
+                         (errno == ENOENT || errno == ECONNREFUSED);
+    ::close(fd);
+    return !refused;
+}
 
 bool is_resurrect_checkout(const fs::path& dir) {
     return fs::is_regular_file(dir / "resurrect.tmux") && fs::is_regular_file(dir / "scripts/save.sh") &&
@@ -207,24 +228,41 @@ constexpr const char* configured_option = "@mtxsave_alerts_configured";
 constexpr const char* alert_hook_index = "[1977]";          // Leaves room for hooks in the user's tmux.conf.
 
 struct RingingWindow { std::string id, name; };
-// Also updates ringing_option, in the same step so that no change is missed in between.
-std::vector<RingingWindow> ringing_windows(const std::string& name) {
+struct ServerState {
+    bool running{false}, alerts_configured{false};
+    std::string alerts;  // The value of alerts_option.
+    std::vector<RingingWindow> ringing;
+};
+// Asks everything in one command. Also updates ringing_option, in the same step so
+// that no change is missed in between, but only if it is out of date: setting an
+// option makes tmux redraw every client.
+ServerState server_state(const std::string& name) {
+    ServerState state;
+    if (!may_be_running(name)) return state;
+    const std::string rings = "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}";
     const auto result = tmux(name, {
-        "set-option", "-gF", ringing_option, "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}", ";",
+        "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
+            std::string("set-option -gF ") + ringing_option + " " + tmux_quote(rings), ";",
+        "display-message", "-p", std::string("#{") + configured_option + "} #{" + alerts_option + "}", ";",
         "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}, OutputCapture::complete);
-    std::vector<RingingWindow> windows;
-    if (result.exit_code != 0) return windows;
+    if (result.exit_code != 0) return state;
+    state.running = true;
     std::istringstream lines(result.output);
-    for (std::string line; std::getline(lines, line);) {
+    std::string line;
+    std::getline(lines, line);
+    const auto space = line.find(' ');
+    state.alerts_configured = space != 0;
+    if (space != std::string::npos) state.alerts = line.substr(space + 1);
+    while (std::getline(lines, line)) {
         std::istringstream fields(line);
         std::string rang;
         RingingWindow window;
         if (fields >> rang >> window.id && rang == "1") {
             std::getline(fields >> std::ws, window.name);
-            windows.push_back(std::move(window));
+            state.ringing.push_back(std::move(window));
         }
     }
-    return windows;
+    return state;
 }
 std::string describe(const std::vector<RingingWindow>& windows) {
     return windows.front().name + (windows.size() > 1 ? " +" + std::to_string(windows.size() - 1) : "") + " needs you";
@@ -254,20 +292,21 @@ void configure_alerts(const std::string& name) {
 void refresh_alerts(const Paths& paths) {
     // One at a time, so the last to finish has seen the newest state.
     const FileLock lock(paths.state / "alerts.lock");
-    std::vector<std::string> active, ringing;
+    std::vector<std::pair<std::string, std::string>> active;  // Name and the alerts it shows.
+    std::vector<std::string> ringing;
     for (const auto& name : configured_projects(paths, false)) {
-        if (!running(name)) continue;
-        active.push_back(name);
+        const auto state = server_state(name);
+        if (!state.running) continue;
+        active.emplace_back(name, state.alerts);
         // A project that has been running since before mtxsave had alerts.
-        if (trim(tmux(name, {"show-options", "-gqv", configured_option}, OutputCapture::complete).output).empty())
-            configure_alerts(name);
-        if (!ringing_windows(name).empty()) ringing.push_back(name);
+        if (!state.alerts_configured) configure_alerts(name);
+        if (!state.ringing.empty()) ringing.push_back(name);
     }
-    for (const auto& name : active) {
+    for (const auto& [name, shown] : active) {
         std::string alerts;
         for (const auto& other : ringing)
             if (other != name) alerts += "#[fg=black,bg=yellow] ● " + other + " #[default] ";
-        (void)tmux(name, {"set-option", "-g", alerts_option, alerts});
+        if (alerts != shown) (void)tmux(name, {"set-option", "-g", alerts_option, alerts});
     }
 }
 // Alerts are an extra: failing to update them must not fail the command.
@@ -1087,7 +1126,7 @@ int stop_all_projects(const Paths& paths) {
     require_executable("tmux");
     int stopped = 0, failed = 0;
     for (const auto& name : configured_projects(paths, true)) {
-        if (!running(name)) continue;
+        if (!may_be_running(name) || !running(name)) continue;
         try { stop_project(paths, name); ++stopped; }
         catch (const std::exception& error) { std::cerr << "mtxsave: " << name << ": " << error.what() << "\n"; ++failed; }
     }
@@ -1492,7 +1531,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
             reset_output_options(name);
             configure_server(paths, project, plugin);
             // Go to the window that rang, unless someone is using the project in another terminal.
-            const auto rang = ringing_windows(name);
+            const auto rang = server_state(name).ringing;
             const auto state = tmux(name, {"display-message", "-p", "#{window_bell_flag} #{session_attached}"}, OutputCapture::complete);
             if (!no_attach && !rang.empty() && trim(state.output) == "0 0")
                 (void)tmux(name, {"select-window", "-t", rang.front().id});
@@ -1568,7 +1607,7 @@ int save_all_projects(const Paths& paths, bool quiet) {
     require_executable("tmux");
     int saved = 0, failed = 0;
     for (const auto& name : configured_projects(paths, !quiet)) {
-        if (!running(name)) continue;
+        if (!may_be_running(name) || !running(name)) continue;
         try {
             save_project(paths, name, quiet);
             ++saved;
@@ -1585,11 +1624,10 @@ void list_projects(const Paths& paths) {
     const auto names = configured_projects(paths, true);
     const bool has_tmux = executable("tmux").has_value();
     for (const auto& name : names) {
-        const bool active = has_tmux && running(name);
+        const auto state = has_tmux ? server_state(name) : ServerState{};
         const bool snapshot = fs::is_regular_file(paths.snapshots(name) / "last");
-        std::cout << name << "\t" << (active ? "running" : snapshot ? "saved" : "configured");
-        if (active)
-            if (const auto rang = ringing_windows(name); !rang.empty()) std::cout << "\t" << describe(rang);
+        std::cout << name << "\t" << (state.running ? "running" : snapshot ? "saved" : "configured");
+        if (!state.ringing.empty()) std::cout << "\t" << describe(state.ringing);
         if (!has_tmux) std::cout << " (tmux unavailable)";
         std::cout << "\n";
     }
@@ -1965,8 +2003,8 @@ bool has_server(const std::string& name) {
     return answers;
 }
 PickerItem picker_item(const Paths& paths, const std::string& name) {
-    if (running(name)) {
-        if (const auto rang = ringing_windows(name); !rang.empty()) return {name, describe(rang), PickerItem::Kind::alert};
+    if (const auto state = server_state(name); state.running) {
+        if (!state.ringing.empty()) return {name, describe(state.ringing), PickerItem::Kind::alert};
         return {name, "running", PickerItem::Kind::running};
     }
     const auto last = paths.snapshots(name) / "last";
@@ -1975,13 +2013,13 @@ PickerItem picker_item(const Paths& paths, const std::string& name) {
 }
 // The window that opening the project would show: one that rang, or the active one.
 PickerPreview running_preview(const std::string& name) {
-    const auto result = tmux(name, {"list-windows", "-F", "#{window_active} #{window_bell_flag} #{alternate_on} #{window_id} #{window_name}"},
-                             OutputCapture::complete);
+    const auto result = tmux(name, {"list-windows", "-F", "#{window_active} #{window_bell_flag} #{alternate_on} #{window_id} #{window_name}", ";",
+                                    "display-message", "-p", "=", ";", "capture-pane", "-e", "-p"}, OutputCapture::complete);
     if (result.exit_code != 0) return {"", "It has stopped.", true};
     struct Entry { bool active, rang, full_screen; std::string id, name; };
     std::vector<Entry> windows;
     std::istringstream lines(result.output);
-    for (std::string line; std::getline(lines, line);) {
+    for (std::string line; std::getline(lines, line) && line != "=";) {
         std::istringstream fields(line);
         Entry window{};
         if (!(fields >> window.active >> window.rang >> window.full_screen >> window.id)) continue;
@@ -1994,7 +2032,9 @@ PickerPreview running_preview(const std::string& name) {
     PickerPreview preview;
     for (const auto& window : windows)
         preview.title += (window.id == shown->id ? "\033[1;4m" : "\033[2m") + std::string(window.rang ? "\033[33m" : "") + window.name + "\033[0m  ";
-    preview.text = tmux(name, {"capture-pane", "-e", "-p", "-t", shown->id}, OutputCapture::complete).output;
+    // The active window came with the list. One that rang takes another command.
+    preview.text = shown->active ? result.output.substr(static_cast<std::size_t>(std::max<std::streamoff>(lines.tellg(), 0)))
+                                 : tmux(name, {"capture-pane", "-e", "-p", "-t", shown->id}, OutputCapture::complete).output;
     preview.from_top = shown->full_screen;
     return preview;
 }
@@ -2118,12 +2158,13 @@ void show_menu(const Paths& paths, std::string client) {
     std::size_t name_width = 0;
     for (const auto& name : configured_projects(paths, false)) {
         if (name == *current) continue;
-        if (!running(name))
+        const auto state = server_state(name);
+        if (!state.running)
             entries.push_back({name, fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured", 2});
-        else if (const auto rang = ringing_windows(name); !rang.empty()) {
-            auto state = "● " + describe(rang);
-            std::replace(state.begin(), state.end(), '#', ' ');  // Special in menu text.
-            entries.push_back({name, state, 0});
+        else if (!state.ringing.empty()) {
+            auto text = "● " + describe(state.ringing);
+            std::replace(text.begin(), text.end(), '#', ' ');  // Special in menu text.
+            entries.push_back({name, text, 0});
         } else entries.push_back({name, "running", 1});
         name_width = std::max(name_width, name.size());
     }
