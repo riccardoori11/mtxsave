@@ -17,6 +17,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -644,17 +645,20 @@ constexpr const char* saved_line = "── Saved ";
 
 // Runs tmux commands on one particular server.
 using TmuxServer = std::function<ProcessResult(std::vector<std::string>)>;
-std::string captured_text(const TmuxServer& server, const std::string& pane, bool full_screen, bool history) {
+// The tmux commands that print everything a pane should bring back.
+std::vector<std::string> capture_commands(const std::string& pane, bool full_screen, bool history) {
     constexpr const char* oldest = "-5000";
-    const auto capture = [&](std::vector<std::string> args) {
-        args.insert(args.begin(), {"capture-pane", "-e", "-p", "-J", "-t", pane});
-        const auto result = server(std::move(args));
-        check(result, "Cannot read the text of pane " + pane);
-        return result.output;
-    };
-    // While a full-screen program runs, -a gives the screen it will return to.
-    const auto raw = !full_screen ? capture({"-S", oldest})
-                                  : (history ? capture({"-S", oldest, "-E", "-1"}) : "") + capture({"-a"});
+    const std::vector<std::string> capture{"capture-pane", "-e", "-p", "-J", "-t", pane};
+    auto args = capture;
+    if (!full_screen) { args.insert(args.end(), {"-S", oldest}); return args; }
+    if (history) {
+        args.insert(args.end(), {"-S", oldest, "-E", "-1", ";"});
+        args.insert(args.end(), capture.begin(), capture.end());
+    }
+    args.push_back("-a");  // While a full-screen program runs, the screen it will return to.
+    return args;
+}
+std::string saved_text(const std::string& raw) {
     std::string text;
     std::vector<std::size_t> ends;  // Where each line that isn't blank ends.
     std::size_t saved_at = std::string::npos, lines_since_saved = 0;
@@ -725,6 +729,11 @@ std::size_t started_panes(const Paths& paths, const std::string& name) {
     for (std::string line; std::getline(done, line);) ++count;
     return count;
 }
+std::string captured_text(const TmuxServer& server, const std::string& pane, bool full_screen, bool history) {
+    const auto result = server(capture_commands(pane, full_screen, history));
+    check(result, "Cannot read the text of pane " + pane);
+    return saved_text(result.output);
+}
 void save_output(const Paths& paths, const std::string& name) {
     const auto directory = output_directory(paths, name);
     if (!read_project(paths, name).terminal_output) {
@@ -748,19 +757,44 @@ void save_output(const Paths& paths, const std::string& name) {
     const auto fresh = directory.string() + ".new-" + std::to_string(::getpid());
     try {
         fs::create_directories(fresh);
+        struct Pane { std::string id, file; bool full_screen, history; };
+        std::vector<Pane> found;
         std::istringstream lines(panes.output);
         for (std::string line; std::getline(lines, line);) {
             std::istringstream fields(line);
             std::string id, position, session;
             int full_screen = 0, history = 0;
             if (!(fields >> id >> full_screen >> history >> position) || !fields.get() || !std::getline(fields, session)) continue;
+            found.push_back({id, session + ":" + position, full_screen != 0, history > 0});
+        }
+        // All panes in one command, with a line after each that can't be in their text.
+        std::random_device random;
+        const auto separator = "mtxsave-" + std::to_string(random()) + "-" + std::to_string(random()) + "\n";
+        std::vector<std::string> commands;
+        for (const auto& pane : found) {
+            if (!commands.empty()) commands.push_back(";");
+            const auto capture = capture_commands(pane.id, pane.full_screen, pane.history);
+            commands.insert(commands.end(), capture.begin(), capture.end());
+            commands.insert(commands.end(), {";", "display-message", "-p", separator.substr(0, separator.size() - 1)});
+        }
+        // This fails if a pane has just closed, or there are too many for one command.
+        const auto all = found.empty() ? ProcessResult{} : server(commands);
+        std::size_t start = 0;
+        for (const auto& pane : found) {
             std::string text;
-            try { text = captured_text(server, id, full_screen != 0, history > 0); }
+            try {
+                if (all.exit_code == 0) {
+                    const auto end = all.output.find(separator, start);
+                    if (end == std::string::npos) throw std::runtime_error("Cannot read the text of the panes");
+                    text = saved_text(all.output.substr(start, end - start));
+                    start = end + separator.size();
+                } else text = captured_text(server, pane.id, pane.full_screen, pane.history);
+            }
             catch (const std::exception&) {
                 if (!running(name)) throw;  // Keep what was saved before.
                 continue;                   // Only this pane has closed.
             }
-            if (!text.empty()) write_output(fresh, session + ":" + position, text);
+            if (!text.empty()) write_output(fresh, pane.file, text);
         }
         write_output(fresh, output_snapshot, fs::read_symlink(paths.snapshots(name) / "last").string() + "\n");
         fs::remove_all(directory);
