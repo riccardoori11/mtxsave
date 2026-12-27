@@ -1099,6 +1099,26 @@ ProcessResult run_plugin(const std::string& name, const fs::path& script) {
     }
     return result;
 }
+// Joins tmux commands so that few processes are needed to run them. One process
+// can't take more than 16 KB, so this makes as many as it needs.
+class TmuxCommands {
+public:
+    void add(std::vector<std::string> command) {
+        std::size_t size = 2;
+        for (auto& argument : command) {
+            argument = argument_escape(argument);
+            size += argument.size() + 1;
+        }
+        if (batches_.empty() || length_ + size > 12000) { batches_.emplace_back(); length_ = 0; }
+        else batches_.back().push_back(";");
+        batches_.back().insert(batches_.back().end(), command.begin(), command.end());
+        length_ += size;
+    }
+    const std::vector<std::vector<std::string>>& batches() const { return batches_; }
+private:
+    std::vector<std::vector<std::string>> batches_;
+    std::size_t length_{0};
+};
 // Does what tmux-resurrect's restore.sh would, which starts dozens of processes for
 // every pane, with a few tmux commands. The plugin still decides which programs to
 // start again. Returns false, having put everything back, for setups that need
@@ -1115,20 +1135,7 @@ bool restore_directly(const Paths& paths, const std::string& name, const fs::pat
     if (settings[2] == "on" && !fs::is_directory(output_directory(paths, name))) return false;  // The script unpacks its own archive.
     const auto shell = settings[2] == "on" ? server_option(name, "default-command") : "";
 
-    // One command can't be longer than 16 KB, so this makes several.
-    std::vector<std::vector<std::string>> commands(1);
-    std::size_t length = 0;
-    const auto add = [&](std::vector<std::string> command) {
-        std::size_t size = 2;
-        for (auto& argument : command) {
-            argument = argument_escape(argument);
-            size += argument.size() + 1;
-        }
-        if (length + size > 12000 && length > 0) { commands.emplace_back(); length = 0; }
-        if (length > 0) commands.back().push_back(";");
-        commands.back().insert(commands.back().end(), command.begin(), command.end());
-        length += size;
-    };
+    TmuxCommands commands;
     std::set<std::string> sessions, windows;
     std::ostringstream programs;
     std::istringstream input(read_file(restoring_directory(paths, name) / "plain"));
@@ -1141,10 +1148,10 @@ bool restore_directly(const Paths& paths, const std::string& name, const fs::pat
         const auto session = stand_in == stand_ins.end() ? fields[1] : stand_in->second;
         const auto window = "=" + session + ":" + fields[2];
         if (fields[0] == "window") {
-            add({"select-layout", "-t", window, fields[6]});
-            add({"rename-window", "-t", window, "--", format_escape(fields[3].substr(1))});
-            if (fields[7] == ":") add({"set-option", "-w", "-u", "-t", window, "automatic-rename"});
-            else add({"set-option", "-w", "-t", window, "automatic-rename", fields[7]});
+            commands.add({"select-layout", "-t", window, fields[6]});
+            commands.add({"rename-window", "-t", window, "--", format_escape(fields[3].substr(1))});
+            if (fields[7] == ":") commands.add({"set-option", "-w", "-u", "-t", window, "automatic-rename"});
+            else commands.add({"set-option", "-w", "-t", window, "automatic-rename", fields[7]});
             continue;
         }
         std::vector<std::string> create;
@@ -1155,15 +1162,15 @@ bool restore_directly(const Paths& paths, const std::string& name, const fs::pat
         create.insert(create.end(), {"-c", format_escape(fields[7].substr(1))});
         if (const auto file = replay / ("pane-" + session + ":" + fields[2] + "." + fields[5]); !shell.empty() && fs::is_regular_file(file))
             create.push_back("cat " + shell_quote(file.string()) + "; exec " + shell);
-        add(create);
-        if (new_session && fields[2] != settings[1]) add({"move-window", "-s", "=" + session + ":" + settings[1], "-t", window});
-        if (!new_session && !new_window) add({"resize-pane", "-t", window, "-U", "999"});  // Leaves room for more.
-        add({"select-pane", "-t", window + "." + fields[5], "-T", format_escape(fields[6])});
+        commands.add(create);
+        if (new_session && fields[2] != settings[1]) commands.add({"move-window", "-s", "=" + session + ":" + settings[1], "-t", window});
+        if (!new_session && !new_window) commands.add({"resize-pane", "-t", window, "-U", "999"});  // Leaves room for more.
+        commands.add({"select-pane", "-t", window + "." + fields[5], "-T", format_escape(fields[6])});
         if (fields[10].size() > 1) programs << session << '\t' << fields[2] << '\t' << fields[5] << '\t' << fields[7].substr(1) << '\t' << fields[10].substr(1) << '\n';
     }
     if (sessions.empty()) return false;
     const auto environment = plugin_environment(name);
-    for (const auto& command : commands) {
+    for (const auto& command : commands.batches()) {
         if (tmux(name, command).exit_code == 0) continue;
         for (const auto& session : sessions) (void)tmux(name, {"kill-session", "-t", argument_escape("=" + session)});
         std::error_code ignored;
@@ -1971,44 +1978,93 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
 // tmux.conf don't matter.
 void create_workspace(const Paths& paths, const Project& project) {
     const auto& name = project.name;
+    const auto& windows = project.windows;
     const auto root = format_escape(project.root.string());
-    // Runs a tmux command that prints the id of what it created.
-    const auto create = [&](std::vector<std::string> args, const std::string& context) {
-        const auto result = tmux(name, std::move(args), OutputCapture::complete);
-        check(result, context);
-        return trim(result.output);
+    const std::string printed = "id ", finished = "finished";
+    std::vector<std::vector<std::string>> panes(windows.size());
+    std::vector<std::string> window_ids;
+    // Runs steps that each belong to a window, and returns the ids they print. Each
+    // ends by printing `finished`, which tells the window of one that failed.
+    const auto run_steps = [&](const TmuxCommands& commands, const std::vector<std::size_t>& steps) {
+        std::vector<std::string> ids;
+        std::size_t done = 0;
+        for (const auto& batch : commands.batches()) {
+            auto result = tmux(name, batch, OutputCapture::complete);
+            std::istringstream lines(result.output);
+            result.output.clear();
+            for (std::string line; std::getline(lines, line);) {
+                if (line == finished) ++done;
+                else if (line.starts_with(printed)) ids.push_back(line.substr(printed.size()));
+                else result.output += line + "\n";
+            }
+            check(result, ids.empty() && window_ids.empty() ? "Cannot create the project session"
+                                      : "Cannot create window " + windows[steps[std::min(done, steps.size() - 1)]].name);
+        }
+        return ids;
     };
-    std::string first_window;
-    for (const auto& window : project.windows) {
-        const auto context = "Cannot create window " + window.name;
-        std::string window_id;
-        if (first_window.empty()) {
-            // The first command starts the server, so it loads the project's tmux.conf.
-            const UserUmask restored;  // The server passes its umask on to every pane.
-            window_id = first_window = create({"-f", (paths.project_state(name) / "tmux.conf").string(),
-                "new-session", "-d", "-s", name, "-n", window.name, "-c", root, "-P", "-F", "#{window_id}", ";",
-                "set-option", "-g", starting_option, "1"},
-                "Cannot create the project session");
-        } else {
-            window_id = create({"new-window", "-d", "-t", "=" + name + ":", "-n", window.name, "-c", root,
-                                "-P", "-F", "#{window_id}"}, context);
+    {
+        TmuxCommands commands;
+        std::vector<std::size_t> steps;
+        for (std::size_t w = 0; w < windows.size(); ++w) {
+            if (w == 0) {
+                commands.add({"-f", (paths.project_state(name) / "tmux.conf").string(),
+                              "new-session", "-d", "-s", name, "-n", windows[w].name, "-c", root, "-P", "-F", printed + "#{window_id}"});
+                commands.add({"set-option", "-g", starting_option, "1"});
+            } else commands.add({"new-window", "-d", "-t", "=" + name + ":", "-n", windows[w].name, "-c", root, "-P", "-F", printed + "#{window_id}"});
+            commands.add({"display-message", "-p", finished});
+            steps.push_back(w);
         }
-        std::vector<std::string> panes{create({"display-message", "-p", "-t", window_id, "#{pane_id}"}, context)};
-        for (std::size_t i = 1; i < window.panes.size(); ++i) {
-            // Splitting the newest pane keeps panes in configuration order.
-            panes.push_back(create({"split-window", "-d", "-t", panes.back(), "-c", root, "-P", "-F", "#{pane_id}"}, context));
-            // Applying the layout after each split leaves room for the next one.
-            tmux_check(name, {"select-layout", "-t", window_id, window.layout}, context);
+        // Asked for last, as hooks in the user's tmux.conf may have added panes.
+        commands.add({"list-panes", "-a", "-F", printed + "#{window_id} #{pane_active} #{pane_id}"});
+        // The first command starts the server, so it loads the project's tmux.conf.
+        const UserUmask restored;  // The server passes its umask on to every pane.
+        const auto ids = run_steps(commands, steps);
+        std::map<std::string, std::string> active;
+        for (const auto& id : ids) {
+            std::istringstream fields(id);
+            std::string window, is_active, pane;
+            fields >> window >> is_active >> pane;
+            if (pane.empty()) window_ids.push_back(window);
+            else if (is_active == "1") active[window] = pane;
         }
-        tmux_check(name, {"select-layout", "-t", window_id, window.layout}, context);
-        for (std::size_t i = 0; i < panes.size(); ++i) {
-            if (window.panes[i].empty()) continue;  // A blank pane is a shell.
-            tmux_check(name, {"send-keys", "-t", panes[i], "-l", window.panes[i]}, context);
-            tmux_check(name, {"send-keys", "-t", panes[i], "Enter"}, context);
+        for (std::size_t w = 0; w < windows.size(); ++w) {
+            if (w >= window_ids.size() || !active.contains(window_ids[w])) throw std::runtime_error("Cannot create window " + windows[w].name + "\nIt has closed.");
+            panes[w].push_back(active[window_ids[w]]);
         }
-        tmux_check(name, {"select-pane", "-t", panes.front()}, context);
     }
-    tmux_check(name, {"select-window", "-t", first_window}, "Cannot select the first window");
+    // Every split needs the id of the pane before it, so each round adds one pane to every window.
+    for (std::size_t i = 1;; ++i) {
+        TmuxCommands commands;
+        std::vector<std::size_t> steps;
+        for (std::size_t w = 0; w < windows.size(); ++w) {
+            if (i >= windows[w].panes.size()) continue;
+            // Splitting the newest pane keeps panes in configuration order.
+            commands.add({"split-window", "-d", "-t", panes[w].back(), "-c", root, "-P", "-F", printed + "#{pane_id}"});
+            // Applying the layout after each split leaves room for the next one.
+            commands.add({"select-layout", "-t", window_ids[w], windows[w].layout});
+            commands.add({"display-message", "-p", finished});
+            steps.push_back(w);
+        }
+        if (steps.empty()) break;
+        const auto ids = run_steps(commands, steps);
+        if (ids.size() != steps.size()) throw std::runtime_error("Cannot create the panes of " + name);
+        for (std::size_t n = 0; n < steps.size(); ++n) panes[steps[n]].push_back(ids[n]);
+    }
+    TmuxCommands commands;
+    std::vector<std::size_t> steps;
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        commands.add({"select-layout", "-t", window_ids[w], windows[w].layout});
+        for (std::size_t i = 0; i < panes[w].size(); ++i) {
+            if (windows[w].panes[i].empty()) continue;  // A blank pane is a shell.
+            commands.add({"send-keys", "-t", panes[w][i], "-l", "--", windows[w].panes[i]});
+            commands.add({"send-keys", "-t", panes[w][i], "Enter"});
+        }
+        commands.add({"select-pane", "-t", panes[w].front()});
+        commands.add({"display-message", "-p", finished});
+        steps.push_back(w);
+    }
+    commands.add({"select-window", "-t", window_ids.front()});
+    (void)run_steps(commands, steps);
 }
 // Replaces this process with a tmux client, so switching between projects
 // doesn't leave a chain of waiting processes behind.
