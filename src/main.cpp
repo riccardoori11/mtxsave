@@ -313,25 +313,22 @@ void prepare_config(const Paths& paths, const Project& project) {
 constexpr const char* capture_option = "@resurrect-capture-pane-contents";
 void configure_server(const Paths& paths, const Project& project, const fs::path& plugin) {
     const auto& name = project.name;
-    tmux_check(name, {"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()}, "Cannot set snapshot directory");
-    if (project.editor_sessions) {
-        tmux_check(name, {"set-option", "-g", "@resurrect-strategy-vim", "session"}, "Cannot configure Vim sessions");
-        tmux_check(name, {"set-option", "-g", "@resurrect-strategy-nvim", "session"}, "Cannot configure Neovim sessions");
-    } else {
-        (void)tmux(name, {"set-option", "-gu", "@resurrect-strategy-vim"});
-        (void)tmux(name, {"set-option", "-gu", "@resurrect-strategy-nvim"});
-    }
-    // mtxsave saves terminal output itself, and turns this on only to restore it.
-    tmux_check(name, {"set-option", "-g", capture_option, "off"}, "Cannot configure saving of terminal output");
+    // All in one command, which stops at the first error. -q accepts unsetting what isn't set.
+    std::vector<std::string> setup{"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()};
+    const auto option = [&](const std::string& key, const std::string& value) {
+        setup.insert(setup.end(), {";", "set-option", value.empty() ? "-gqu" : "-g", key});
+        if (!value.empty()) setup.push_back(value);
+    };
+    for (const char* editor : {"@resurrect-strategy-vim", "@resurrect-strategy-nvim"}) option(editor, project.editor_sessions ? "session" : "");
+    option(capture_option, "off");  // mtxsave saves terminal output itself, and turns this on only to restore it.
     auto programs = project.resurrect_processes;
     if (project.claude_sessions && programs != ":all:" && programs != "false") programs += programs.empty() ? "claude" : " claude";
-    if (!programs.empty())
-        tmux_check(name, {"set-option", "-g", "@resurrect-processes", programs}, "Cannot configure restored programs");
-    else (void)tmux(name, {"set-option", "-gu", "@resurrect-processes"});
-    tmux_check(name, {"run-shell", "bash " + shell_quote((plugin / "resurrect.tmux").string())}, "Cannot load tmux-resurrect");
+    option("@resurrect-processes", programs);
     const auto command = save_command(paths, name, plugin);
-    tmux_check(name, {"set-hook", "-g", "client-detached", "run-shell -b " + tmux_quote(command)}, "Cannot configure saving on detach");
-    tmux_check(name, {"bind-key", "C-s", "run-shell", command + " && tmux display-message " + shell_quote("Saved " + name)}, "Cannot configure save shortcut");
+    setup.insert(setup.end(), {";", "run-shell", "bash " + shell_quote((plugin / "resurrect.tmux").string()),
+                               ";", "set-hook", "-g", "client-detached", "run-shell -b " + tmux_quote(command),
+                               ";", "bind-key", "C-s", "run-shell", command + " && tmux display-message " + shell_quote("Saved " + name)});
+    tmux_check(name, setup, "Cannot configure the project's tmux server");
     // Leave the key alone if the user's tmux.conf binds it.
     const std::string menu_marker = " menu --client ";
     const auto bound = tmux(name, {"list-keys", "-T", "prefix", menu_key}, OutputCapture::complete);
