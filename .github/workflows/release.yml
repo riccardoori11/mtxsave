@@ -28,6 +28,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     # An older glibc than the runner's, so the binary runs on more distributions
     # (glibc 2.34+: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 and newer).
     container: ubuntu:22.04
@@ -77,10 +78,12 @@ jobs:
           name: mtxsave-linux-${{ matrix.arch }}
           path: mtxsave-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
+          retention-days: 7  # The release keeps its own copy.
 
   release:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
