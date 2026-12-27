@@ -186,6 +186,14 @@ std::string own_command() {
             command += std::string(" ") + variable + "=" + shell_quote(fs::absolute(value).string());
     return command + " " + shell_quote(own_executable());
 }
+// tmux puts a backslash before those in the names of sessions and windows, and
+// some versions before other characters.
+std::string without_escapes(const std::string& name) {
+    std::string result;
+    for (std::size_t i = 0; i < name.size(); ++i)
+        if (name[i] != '\\' || ++i < name.size()) result += name[i];
+    return result;
+}
 // Protects text from tmux format expansion, where # is special.
 std::string format_escape(const std::string& text) {
     std::string result;
@@ -684,7 +692,7 @@ Restoring prepare_restore(const Paths& paths, const std::string& name) {
         for (std::size_t i = 0; i < fields.size(); ++i) plain << (i ? "\t" : "") << fields[i];
         plain << '\n';
         if (fields.size() >= 2 && (fields[0] == "pane" || fields[0] == "window") && !fields[1].empty() &&
-            (fields[1] == "0" || fields[1].find('#') != std::string::npos || std::string("$@%=").find(fields[1].front()) != std::string::npos))
+            (fields[1] == "0" || fields[1].find_first_of("#\\") != std::string::npos || std::string("$@%=").find(fields[1].front()) != std::string::npos))
             fields[1] = size.stand_ins.try_emplace(fields[1], "mtxsave-restoring-" + std::to_string(size.stand_ins.size())).first->second;
         if (fields[0] == "pane" && fields.size() >= 11) {  // Read twice by the plugin.
             size.pane_base = std::min(size.pane_base, std::atoi(fields[5].c_str()));
@@ -1004,7 +1012,7 @@ void restore_snapshot(const Paths& paths, const Project& project, const fs::path
     auto hook = "cleanup_restored_pane_contents() { :; }; mv -f " + shell_quote((directory / "plain").string()) + " " +
                 shell_quote((directory / "last").string()) + "; ";
     for (const auto& [session, stand_in] : size.stand_ins)
-        hook += "tmux rename-session -t =" + stand_in + " " + shell_quote(format_escape(session)) + "; ";
+        hook += "tmux rename-session -t =" + stand_in + " " + shell_quote(format_escape(without_escapes(session))) + "; ";
     hook += user_hook;
     // Panes are found by their numbers, so count from where the saved ones did until they are all back.
     if (size.pane_base <= 1)
@@ -1123,13 +1131,8 @@ bool save_directly(const Paths& paths, const std::string& name) {
             std::string value;
             for (std::string line; std::getline(rename_lines, line) && line != "=";) value = line;
             record[7] = value.empty() ? ":" : value;
-            // tmux escapes the backslashes in window names, and the script undoes that.
-            std::string window_name;
-            for (std::size_t n = 0; n < record[3].size(); ++n)
-                if (record[3][n] != '\\' || ++n < record[3].size()) window_name += record[3][n];
-            record[3] = window_name;
+            record[3] = without_escapes(record[3]);  // Like the script.
         } else if (record[0] != "state" || record.size() != 3) return false;
-        if (record[1].find('\\') != std::string::npos) return false;
         if (record[0] != "state" && std::any_of(record.begin(), record.end(), [](const auto& field) { return field.empty(); })) return false;
         for (std::size_t n = 0; n < record.size(); ++n) text += (n ? "\t" : "") + record[n];
         text += '\n';
