@@ -235,6 +235,8 @@ constexpr const char* configured_option = "@mtxsave_alerts_configured";
 constexpr const char* alert_hook_index = "[1977]";          // Leaves room for hooks in the user's tmux.conf.
 
 struct RingingWindow { std::string id, name; };
+// Whether any window rings now, which ringing_option remembers from the last time.
+constexpr const char* rings_format = "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}";
 struct ServerState {
     bool running{false}, alerts_configured{false};
     std::string alerts;  // The value of alerts_option.
@@ -246,7 +248,7 @@ struct ServerState {
 ServerState server_state(const std::string& name) {
     ServerState state;
     if (!may_be_running(name)) return state;
-    const std::string rings = "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}";
+    const std::string rings = rings_format;
     const auto result = tmux(name, {
         "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
             std::string("set-option -gF ") + ringing_option + " " + tmux_quote(rings), ";",
@@ -283,7 +285,9 @@ void configure_alerts(const std::string& name) {
     const std::string ringing = std::string("#{") + ringing_option + "}";
     // A program can ring many times a second. Only the first one is news.
     hook("alert-bell", "#{&&:#{window_bell_flag},#{!=:" + ringing + ",1}}");
-    for (const char* event : {"client-session-changed", "session-window-changed", "window-unlinked"}) hook(event, ringing);
+    // Going to another window matters only if it was the last one that rang.
+    for (const char* event : {"client-session-changed", "session-window-changed", "window-unlinked"})
+        hook(event, "#{&&:" + ringing + ",#{!=:" + ringing + "," + rings_format + "}}");
 
     (void)tmux(name, {"set-option", "-g", configured_option, "1"});
 
