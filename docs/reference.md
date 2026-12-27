@@ -159,6 +159,11 @@ restored, each its own, with options such as `--model`. It waits for you: nothin
 is sent. A prompt given on the command line isn't repeated. Turn this off with
 `claude_sessions = false`.
 
+If Claude Code was started with an option that mtxsave doesn't know, it comes back
+without `--dangerously-skip-permissions`, `--permission-mode` and `--allowedTools`.
+A `CLAUDE_CONFIG_DIR` set only for that command isn't kept, so set it in your
+shell's startup file instead.
+
 This uses files that Claude Code keeps in `~/.claude/sessions`. If a future
 version changes them, those panes open as a shell.
 
