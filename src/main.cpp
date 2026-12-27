@@ -24,6 +24,18 @@
 namespace work {
 namespace {
 constexpr const char* version = "0.4.1";
+// mtxsave keeps its own files private, but that must not reach what the user
+// runs or creates. This restores the umask mtxsave was started with.
+mode_t user_umask = 0022;  // Set at startup.
+class UserUmask {
+public:
+    UserUmask() : previous_(::umask(user_umask)) {}
+    ~UserUmask() { ::umask(previous_); }
+    UserUmask(const UserUmask&) = delete;
+    UserUmask& operator=(const UserUmask&) = delete;
+private:
+    mode_t previous_;
+};
 class ProjectLock {
 public:
     ProjectLock(const Paths& paths, const std::string& name) {
@@ -573,6 +585,7 @@ void create_workspace(const Paths& paths, const Project& project) {
         std::string window_id;
         if (first_window.empty()) {
             // The first command starts the server, so it loads the project's tmux.conf.
+            const UserUmask restored;  // The server passes its umask on to every pane.
             window_id = first_window = create({"-f", (paths.project_state(name) / "tmux.conf").string(),
                 "new-session", "-d", "-s", name, "-n", window.name, "-c", root, "-P", "-F", "#{window_id}"},
                 "Cannot create the project session");
@@ -603,6 +616,7 @@ void create_workspace(const Paths& paths, const Project& project) {
     std::cout.flush();
     ::unsetenv("TMUX");
     ::unsetenv("TMUX_PANE");
+    const UserUmask restored;  // When switching, the client runs mtxsave again.
     auto args = tmux_args(name, {"attach-session"});
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
@@ -655,8 +669,11 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
             const bool has_snapshot = fs::exists(last) || fs::is_symlink(last);
             if (has_snapshot && !fresh) {
                 const auto expected = saved_panes(last, true);
-                tmux_check(name, {"-f", (paths.project_state(name) / "tmux.conf").string(),
-                                 "new-session", "-d", "-s", "0"}, "Cannot start restoration server");
+                {
+                    const UserUmask restored;  // The server passes its umask on to every pane.
+                    tmux_check(name, {"-f", (paths.project_state(name) / "tmux.conf").string(),
+                                     "new-session", "-d", "-s", "0"}, "Cannot start restoration server");
+                }
                 try {
                     configure_server(paths, project, plugin);
                     check(run({"bash", (plugin / "scripts/restore.sh").string()}, OutputCapture::diagnostic, plugin_environment(name)), "Restoration failed");
@@ -768,7 +785,7 @@ std::optional<std::string> ask(const Paths& paths, const std::string& prompt, co
     return answer;
 }
 // Creates a project by asking for its directory and name, then opens it.
-void new_project(const Paths& paths, const std::string& client, mode_t user_umask) {
+void new_project(const Paths& paths, const std::string& client) {
     require_executable("bash");
     if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
         throw std::runtime_error("This asks questions, so it needs a terminal. Use mtxsave init NAME --root DIRECTORY instead.");
@@ -799,10 +816,10 @@ void new_project(const Paths& paths, const std::string& client, mode_t user_umas
         const auto create = ask(paths, "It doesn't exist. Create it? [y/n] ", "");
         if (!create) return cancelled();
         if (*create != "y" && *create != "Y" && *create != "yes") continue;
-        // The program's own files are private, but this folder is the user's.
-        const auto private_umask = ::umask(user_umask);
-        fs::create_directories(root, error);
-        ::umask(private_umask);
+        {
+            const UserUmask restored;
+            fs::create_directories(root, error);
+        }
         if (!error) break;
         std::cout << "Cannot create it: " << error.message() << "\n";
     }
@@ -1000,7 +1017,7 @@ void ensure_utf8_locale() {
     if (!is_utf8(ctype && *ctype ? ctype : lang)) ::setenv("LC_CTYPE", "C.UTF-8", 1);
 }
 int main_impl(int argc, char** argv) {
-    const auto user_umask = ::umask(0077);
+    user_umask = ::umask(0077);
     ensure_utf8_locale();
     if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "help")) { help(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "--version") { std::cout << "mtxsave " << version << "\n"; return 0; }
@@ -1035,7 +1052,7 @@ int main_impl(int argc, char** argv) {
     if (command == "new") {
         const bool with_client = argc == 4 && std::string(argv[2]) == "--client";
         if (argc != 2 && !with_client) throw std::runtime_error("Usage: mtxsave new");
-        new_project(paths, with_client ? argv[3] : "", user_umask);
+        new_project(paths, with_client ? argv[3] : "");
         return 0;
     }
     if (command == "init") {
