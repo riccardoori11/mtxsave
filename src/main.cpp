@@ -442,8 +442,8 @@ ServerSettings server_settings(const std::string& name) {
     const std::string separator = "mtxsave-" + std::to_string(std::random_device{}());
     // Without any keys the last one fails, so only what it printed counts.
     const auto result = tmux(name, {
-        "display-message", "-p", std::string("server\t#{") + starting_option + "}\t#{@mtxsave_default_command}\t#{@resurrect-save}#{@resurrect-restore}\t"
-            "#{window_bell_flag}\t#{session_attached}", ";",
+        "display-message", "-p", std::string("server\t#{") + starting_option + "}\t#{?@mtxsave_default_command,1,}\t#{?@resurrect-save,1,}#{?@resurrect-restore,1,}\t"
+            "#{window_bell_flag}\t#{session_attached}\t#{session_id}", ";",
         "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id}", ";", "display-message", "-p", separator, ";",
         "show-options", "-gv", "status-right-length", ";", "show-options", "-gv", "status-right", ";", "display-message", "-p", separator, ";",
         "if-shell", "-F", "1", "list-keys -T prefix"}, OutputCapture::complete);  // By itself, list-keys would start a server.
@@ -451,7 +451,12 @@ ServerSettings server_settings(const std::string& name) {
     std::string line;
     std::getline(lines, line);
     const auto fields = split_tabs(line);
-    if (fields.size() != 6 || fields[0] != "server") return settings;
+    if (fields.size() != 7 || fields[0] != "server") {
+        // Filling a server that is in use would add a second copy of everything.
+        if (running(name)) throw std::runtime_error("Cannot read the settings of the project's tmux server");
+        return settings;
+    }
+    if (fields[6].empty()) return settings;  // With exit-empty off, a server stays when its last session closes.
     settings.running = true;
     settings.starting = !fields[1].empty();
     settings.replaying = !fields[2].empty();
