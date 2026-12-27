@@ -149,6 +149,7 @@ std::optional<std::string> enclosing_project() {
     return socket.substr(prefix.size());
 }
 constexpr const char* menu_key = "C-p";
+constexpr const char* back_key = "L";  // Where tmux switches to the last session, which a project has no use for.
 // Configured project names in sorted order. Files with invalid names are skipped,
 // with a warning unless `warn` is false.
 std::vector<std::string> configured_projects(const Paths& paths, bool warn) {
@@ -170,6 +171,7 @@ std::vector<std::string> configured_projects(const Paths& paths, bool warn) {
 // puts the names of ringing projects in the status line of all the others.
 constexpr const char* alerts_option = "@mtxsave_alerts";    // What the status line shows.
 constexpr const char* ringing_option = "@mtxsave_ringing";  // Whether this server has marked windows.
+constexpr const char* previous_option = "@mtxsave_previous";  // The project a switch came from.
 constexpr const char* configured_option = "@mtxsave_alerts_configured";
 constexpr const char* alert_hook_index = "[1977]";          // Leaves room for hooks in the user's tmux.conf.
 
@@ -290,6 +292,12 @@ void configure_server(const Paths& paths, const Project& project, const fs::path
         tmux_check(name, {"bind-key", menu_key, "run-shell", "-b",
                           format_escape(own_command()) + menu_marker + "'#{client_name}' 2>&1 || true"},
                    "Cannot configure project menu shortcut");
+    const std::string back_marker = " open - --client ";
+    const auto back = tmux(name, {"list-keys", "-T", "prefix", back_key}, OutputCapture::complete);
+    if (back.output.find("switch-client -l") != std::string::npos || back.output.find(back_marker) != std::string::npos)
+        tmux_check(name, {"bind-key", back_key, "run-shell", "-b",
+                          format_escape(own_command()) + back_marker + "'#{client_name}' 2>&1 || true"},
+                   "Cannot configure the shortcut for going back");
     configure_alerts(name);
 }
 Environment plugin_environment(const std::string& name) {
@@ -648,7 +656,14 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
     catch (const std::exception& error) { if (!quiet) std::cerr << "mtxsave: Terminal output was not saved: " << error.what() << "\n"; }
     if (!quiet) std::cout << "Saved " << name << "\n";
 }
-void kill_project(const Paths& paths, const std::string& name) {
+// Runs an on_start or on_stop command in the project's root. Returns its exit code.
+int run_project_command(const Project& project, const std::string& command) {
+    std::cout << "$ " << command << std::endl;
+    const UserUmask restored;
+    return run({"bash", "-c", "cd -- \"$1\" && eval \"$2\"", "bash", project.root.string(), command}, OutputCapture::inherit,
+               {{"TMUX", std::nullopt}, {"TMUX_PANE", std::nullopt}, {"MTXSAVE_PROJECT", project.name}}).exit_code;
+}
+void kill_project(const Paths& paths, const std::string& name, const std::string& done = "Killed") {
     validate_name(name);
     require_executable("tmux");
     // Check before locking, which creates the state folder, so a typo leaves nothing behind.
@@ -656,9 +671,44 @@ void kill_project(const Paths& paths, const std::string& name) {
         throw std::runtime_error("Project '" + name + "' is not running.");
     ProjectLock lock(paths, name);
     if (!running(name)) throw std::runtime_error("Project '" + name + "' is not running.");
-    tmux_check(name, {"kill-server"}, "Cannot kill project '" + name + "'");
+    // A broken configuration must not keep a project from being stopped.
+    std::optional<Project> project;
+    try { project = read_project(paths, name); } catch (const std::exception&) {}
+    // Run from inside the project, this loses its terminal together with the server.
+    const bool inside = enclosing_project() == name;
+    if (inside) std::signal(SIGHUP, SIG_IGN);
+    tmux_check(name, {"kill-server"}, "Cannot stop project '" + name + "'");
+    if (inside)
+        if (const int null = ::open("/dev/null", O_RDWR | O_CLOEXEC); null >= 0)
+            for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) ::dup2(null, fd);
     try_refresh_alerts(paths);
-    std::cout << "Killed " << name << "\n";
+    std::cout << done << " " << name << "\n";
+    if (project && !project->on_stop.empty())
+        if (const int code = run_project_command(*project, project->on_stop))
+            throw std::runtime_error(name + " has stopped, but its on_stop command failed (exit " + std::to_string(code) + ").");
+}
+// Saves a project, and stops it if that worked.
+void stop_project(const Paths& paths, const std::string& name) {
+    save_project(paths, name, true);
+    kill_project(paths, name, "Stopped");
+}
+int stop_all_projects(const Paths& paths) {
+    require_executable("tmux");
+    int stopped = 0, failed = 0;
+    for (const auto& name : configured_projects(paths, true)) {
+        if (!running(name)) continue;
+        try { stop_project(paths, name); ++stopped; }
+        catch (const std::exception& error) { std::cerr << "mtxsave: " << name << ": " << error.what() << "\n"; ++failed; }
+    }
+    if (stopped == 0 && failed == 0) std::cout << "No running projects.\n";
+    return failed == 0 ? 0 : 1;
+}
+// Stopping the project this runs in would end this process half-way. Lets the
+// terminal showing the project do it instead, after detaching. Returns whether it could.
+bool stop_from_terminal(const std::string& name, const std::string& arguments) {
+    const auto attached = tmux(name, {"display-message", "-p", "#{session_attached}"}, OutputCapture::complete);
+    if (attached.exit_code != 0 || trim(attached.output) == "0") return false;
+    return run({"tmux", "detach-client", "-E", "exec " + own_command() + " stop " + arguments}).exit_code == 0;
 }
 // Deletes a stopped project's configuration and its saved state (snapshots and
 // generated files). Also cleans up state left behind without a configuration.
@@ -672,13 +722,15 @@ void delete_project(const Paths& paths, const std::string& name) {
     ProjectLock lock(paths, name);
     // A running server would write a new snapshot when a client detaches.
     if (executable("tmux") && running(name))
-        throw std::runtime_error("Project '" + name + "' is running. Stop it first with: mtxsave kill " + name);
+        throw std::runtime_error("Project '" + name + "' is running. Stop it first with: mtxsave stop " + name);
     if (fs::exists(fs::symlink_status(file)) && !fs::remove(file))
         throw std::runtime_error("Cannot delete project configuration: " + file.string());
     for (const auto& entry : fs::directory_iterator(state))
         if (entry.path().filename() != "lock") fs::remove_all(entry.path());
     const auto last_project = paths.state / "last-project";
     if (fs::is_regular_file(last_project) && trim(read_file(last_project)) == name) fs::remove(last_project);
+    const auto previous = paths.state / "previous-project";
+    if (fs::is_regular_file(previous) && trim(read_file(previous)) == name) fs::remove(previous);
     // Best effort: the state folder now holds only its lock file.
     std::error_code ignored;
     fs::remove(state / "lock", ignored);
@@ -728,10 +780,9 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
         throw std::runtime_error("Project already exists: " + new_name + ". Nothing was renamed.");
     if (executable("tmux")) {
         if (running(old_name))
-            throw std::runtime_error("Project '" + old_name + "' is running. Detach from it to save it, "
-                                     "then stop it with: mtxsave kill " + old_name);
+            throw std::runtime_error("Project '" + old_name + "' is running. Stop it first with: mtxsave stop " + old_name);
         if (running(new_name))
-            throw std::runtime_error("A tmux server for '" + new_name + "' is running. Stop it with: mtxsave kill " + new_name);
+            throw std::runtime_error("A tmux server for '" + new_name + "' is running. Stop it with: mtxsave stop " + new_name);
     }
     const auto old_state = paths.project_state(old_name);
     const auto new_state = paths.project_state(new_name);
@@ -766,9 +817,9 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
         }
         throw;
     }
-    const auto last_project = paths.state / "last-project";
-    if (fs::is_regular_file(last_project) && trim(read_file(last_project)) == old_name)
-        write_atomic(last_project, new_name + "\n");
+    for (const char* record : {"last-project", "previous-project"})
+        if (const auto file = paths.state / record; fs::is_regular_file(file) && trim(read_file(file)) == old_name)
+            write_atomic(file, new_name + "\n");
     // Best effort: the old state folder now holds only its lock file.
     std::error_code ignored;
     fs::remove(old_state / "lock", ignored);
@@ -851,10 +902,27 @@ void switch_project(const Paths& paths, const std::string& from, const std::stri
     if (!client.empty()) args.insert(args.end(), {"-t", client});
     check(run(args), "Cannot switch to " + to);
 }
-void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh) {
+// The project to go back to: inside one, where it was switched to from, or else
+// the one used before.
+std::string previous_project(const Paths& paths) {
+    const auto current = enclosing_project();
+    std::vector<std::string> candidates;
+    if (current) candidates.push_back(trim(tmux(*current, {"show-options", "-gqv", previous_option}, OutputCapture::complete).output));
+    for (const char* record : {"last-project", "previous-project"}) {
+        if (!current && std::string(record) == "last-project") continue;  // That is what plain mtxsave opens.
+        if (const auto file = paths.state / record; fs::is_regular_file(file)) candidates.push_back(trim(read_file(file)));
+    }
+    for (const auto& name : candidates)
+        if (is_valid_name(name) && name != current && fs::is_regular_file(paths.project(name))) return name;
+    throw std::runtime_error("There is no previous project yet.");
+}
+// `client` is the terminal to switch, if not the one this runs in. `from` is the
+// project it is coming from.
+void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh,
+                  const std::string& client = "", const std::string& from = "") {
     validate_name(name);
     if (!no_attach) {
-        if (const auto from = enclosing_project()) { switch_project(paths, *from, name, fresh); return; }
+        if (const auto current = enclosing_project()) { switch_project(paths, *current, name, fresh, client); return; }
     }
     // Check before locking, which creates the state folder, so a typo leaves nothing behind.
     (void)existing_project_file(paths, name);
@@ -879,6 +947,15 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
                 (void)tmux(name, {"select-window", "-t", rang.front().id});
             std::cout << "Reusing running project " << name << "\n";
         } else {
+            if (!project.on_start.empty())
+                if (const int code = run_project_command(project, project.on_start)) {
+                    std::cerr << "mtxsave: The on_start command failed (exit " << code << ").\n";
+                    if (!no_attach) {
+                        std::cerr << "Press Enter to open " << name << " anyway, or Ctrl-C to cancel." << std::flush;
+                        std::string ignored;
+                        std::getline(std::cin, ignored);
+                    }
+                }
             const auto last = paths.snapshots(name) / "last";
             const bool has_snapshot = fs::exists(last) || fs::is_symlink(last);
             if (has_snapshot && !fresh) {
@@ -914,7 +991,11 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
                 std::cout << "Created workspace for " << name << "\n";
             }
         }
-        write_atomic(paths.state / "last-project", name + "\n");
+        const auto last_project = paths.state / "last-project";
+        if (const auto before = fs::is_regular_file(last_project) ? trim(read_file(last_project)) : ""; !before.empty() && before != name)
+            write_atomic(paths.state / "previous-project", before + "\n");
+        write_atomic(last_project, name + "\n");
+        if (!from.empty() && from != name) (void)tmux(name, {"set-option", "-g", previous_option, from});
     } // Release the lock before attaching: the detach hook needs it to save.
     try_refresh_alerts(paths);
     if (!no_attach) attach(name);
@@ -1267,6 +1348,8 @@ void help() {
         "  mtxsave menu                          Search, preview and switch projects (prefix C-p)\n"
         "  mtxsave save [NAME] [--quiet]         Save a running project\n"
         "  mtxsave save --all [--quiet]          Save every running project\n"
+        "  mtxsave open -                        Go back to the previous project (prefix L)\n"
+        "  mtxsave stop [NAME | --all]           Save a project, then stop it\n"
         "  mtxsave kill [NAME]                   Stop a project server without saving\n"
         "  mtxsave rename OLD NEW                Rename a stopped project\n"
         "  mtxsave delete NAME                   Delete a stopped project and its snapshots\n"
@@ -1415,8 +1498,9 @@ int main_impl(int argc, char** argv) {
                   << "\nOpen: mtxsave open " << name << "\n";
         return 0;
     }
-    if (command == "open" || command == "save" || command == "kill") {
+    if (command == "open" || command == "save" || command == "stop" || command == "kill") {
         std::optional<std::string> name, return_to;
+        std::string client;
         bool no_attach = false, fresh = false, quiet = false, all = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg(argv[i]);
@@ -1424,20 +1508,25 @@ int main_impl(int argc, char** argv) {
             else if (arg == "--fresh" && command == "open") fresh = true;
             // Internal: the project to go back to when switching fails.
             else if (arg == "--return-to" && command == "open" && i + 1 < argc) return_to = argv[++i];
+            // Internal: for the key binding, which runs outside any pane.
+            else if (arg == "--client" && command == "open" && i + 1 < argc) client = argv[++i];
+            else if (arg == "-" && command == "open" && !name) name = previous_project(paths);
             else if (arg == "--quiet" && command == "save") quiet = true;
-            else if (arg == "--all" && command == "save") all = true;
+            else if (arg == "--all" && (command == "save" || command == "stop")) all = true;
             else if (arg.starts_with("-")) throw std::runtime_error("Unknown option: " + arg);
             else if (!name) name = arg;
             else throw std::runtime_error("Unexpected argument: " + arg);
         }
         if (all) {
             if (name) throw std::runtime_error("Use either a project name or --all, not both.");
-            return save_all_projects(paths, quiet);
+            if (command == "save") return save_all_projects(paths, quiet);
+            if (const auto current = enclosing_project(); current && stop_from_terminal(*current, "--all")) return 0;
+            return stop_all_projects(paths);
         }
         if (!name) name = current_project(paths);
         validate_name(*name);
         if (command == "open") {
-            try { open_project(paths, *name, no_attach, fresh); }
+            try { open_project(paths, *name, no_attach, fresh, client, return_to.value_or("")); }
             catch (const std::exception& error) {
                 if (!return_to || !is_valid_name(*return_to) || !running(*return_to)) throw;
                 std::cerr << "mtxsave: " << error.what() << "\nPress Enter to go back to " << *return_to << "." << std::flush;
@@ -1447,6 +1536,9 @@ int main_impl(int argc, char** argv) {
             }
         }
         else if (command == "save") save_project(paths, *name, quiet);
+        else if (command == "stop") {
+            if (enclosing_project() != *name || !stop_from_terminal(*name, *name)) stop_project(paths, *name);
+        }
         else kill_project(paths, *name);
         return 0;
     }

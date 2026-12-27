@@ -31,6 +31,7 @@ _mtxsave() {
         'open:reconnect, restore, or create a project, then attach'
         'menu:pick a project to switch to, from inside one'
         'save:save a running project'
+        'stop:save a project, then stop it'
         'kill:stop a project server without saving'
         'new:create a project step by step, then open it'
         'init:create a project configuration'
@@ -64,6 +65,11 @@ _mtxsave() {
             _arguments \
                 '--quiet[print nothing on success]' \
                 '(1)--all[save every running project]' \
+                '(--all)1::project:_mtxsave_projects'
+            ;;
+        stop)
+            _arguments \
+                '(1)--all[stop every running project]' \
                 '(--all)1::project:_mtxsave_projects'
             ;;
         kill)

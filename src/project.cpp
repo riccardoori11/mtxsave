@@ -150,6 +150,8 @@ Project read_project(const Paths& paths, const std::string& name) {
                 if (value != "true" && value != "false") fail("terminal_output must be true or false.");
                 result.terminal_output = value == "true";
             } else if (key == "resurrect_processes") result.resurrect_processes = value;
+            else if (key == "on_start") result.on_start = value;
+            else if (key == "on_stop") result.on_stop = value;
             else fail("Unknown setting: " + key);
         } else {
             if (key == "pane") window->panes.push_back(value);
@@ -177,7 +179,10 @@ std::string project_template(const fs::path& root) {
            "# What was on screen is saved too, in files only you can read. To turn that off:\n"
            "# terminal_output = false\n"
            "# Optional: use resurrect's process matching syntax for additional programs.\n"
-           "# resurrect_processes = nvim vim tail\n\n"
+           "# resurrect_processes = nvim vim tail\n"
+           "# Optional: commands to run in the root when the project starts and stops.\n"
+           "# on_start = docker compose up -d\n"
+           "# on_stop = docker compose down\n\n"
            "[window code]\npane =\n\n"
            "[window tools]\npane =\n";
 }

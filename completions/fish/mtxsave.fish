@@ -29,7 +29,7 @@ function __mtxsave_wants_project
     return 0
 end
 
-set -l commands open menu save kill new init rename delete list config help
+set -l commands open menu save stop kill new init rename delete list config help
 
 complete -c mtxsave -f
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -l help -d 'Show help'
@@ -37,6 +37,7 @@ complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -l version -d
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a open -d 'Reconnect, restore, or create, then attach'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a menu -d 'Pick a project to switch to, from inside one'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a save -d 'Save a running project'
+complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a stop -d 'Save a project, then stop it'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a kill -d 'Stop a project server without saving'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a new -d 'Create a project step by step, then open it'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a init -d 'Create a project configuration'
@@ -50,8 +51,9 @@ complete -c mtxsave -n '__fish_seen_subcommand_from open' -l no-attach -d 'Start
 complete -c mtxsave -n '__fish_seen_subcommand_from open' -l fresh -d 'Build from the configuration'
 complete -c mtxsave -n '__fish_seen_subcommand_from save' -l quiet -d 'Print nothing on success'
 complete -c mtxsave -n '__fish_seen_subcommand_from save; and __mtxsave_wants_project' -l all -d 'Save every running project'
+complete -c mtxsave -n '__fish_seen_subcommand_from stop; and __mtxsave_wants_project' -l all -d 'Stop every running project'
 
-complete -c mtxsave -n '__fish_seen_subcommand_from open save kill rename delete config; and __mtxsave_wants_project' \
+complete -c mtxsave -n '__fish_seen_subcommand_from open save stop kill rename delete config; and __mtxsave_wants_project' \
     -a '(__mtxsave_project_names)' -d Project
 
 # mtxsave init NAME --root DIRECTORY

@@ -19,6 +19,8 @@
 | `mtxsave new` | Create a project step by step, then open it |
 | `mtxsave init NAME [--root DIR]` | Create a project in the current directory, or in `DIR` |
 | `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
+| `mtxsave open -` | Go back to the previous project |
+| `mtxsave stop [NAME \| --all]` | Save a project, then stop it; if saving fails, it keeps running |
 | `mtxsave kill [NAME]` | Stop a project without saving |
 | `mtxsave rename OLD NEW` | Rename a stopped project |
 | `mtxsave delete NAME` | Delete a stopped project and its snapshots |
@@ -42,6 +44,9 @@ editor_sessions = true
 terminal_output = true
 # Extra programs to restart on restore.
 resurrect_processes = htop
+# Commands to run in the root when the project starts and when it stops.
+on_start = docker compose up -d
+on_stop = docker compose down
 
 [window code]
 # Each pane line is one pane.
@@ -60,7 +65,11 @@ pane =
 
 Values are literal, so don't quote them, and comments go on their own lines.
 The configuration is only used to create a workspace. To rebuild after changing
-it, run `mtxsave kill NAME`, then `mtxsave open NAME --fresh`.
+it, run `mtxsave stop NAME`, then `mtxsave open NAME --fresh`.
+
+`on_start` runs before the panes are created, whenever the project wasn't running
+yet. `on_stop` runs after `mtxsave stop` or `mtxsave kill`, but not when the
+computer shuts down.
 
 Shared tmux settings, such as key bindings, go in `~/.config/mtxsave/tmux.conf`.
 
@@ -87,7 +96,8 @@ To open the menu with another key, add this to `~/.config/mtxsave/tmux.conf`:
 bind g run-shell -b 'mtxsave menu 2>&1'
 ```
 
-mtxsave leaves `prefix C-p` alone if you bind it yourself.
+`prefix L` goes back to the project you switched from, and pressing it again
+returns. mtxsave leaves `prefix C-p` and `prefix L` alone if you bind them yourself.
 
 ## Alerts
 

@@ -31,7 +31,8 @@ mtxsave init myapp
 mtxsave open myapp
 ```
 
-Detach with `prefix d` to save. Run `mtxsave` to return to your last project.
+Detach with `prefix d` to save. Run `mtxsave` to return to your last project,
+and press `prefix L` inside one to jump back to the project before it.
 
 <a href="docs/switching.mp4"><img src="docs/switching.gif" alt="Demo: switching between projects with the project menu" width="800"></a>
 
@@ -41,7 +42,7 @@ Detach with `prefix d` to save. Run `mtxsave` to return to your last project.
 | `mtxsave new` | Create a project step by step |
 | `mtxsave list` | List projects |
 | `mtxsave save [NAME]` | Save now (`prefix C-s`) |
-| `mtxsave kill [NAME]` | Stop without saving |
+| `mtxsave stop [NAME]` | Save, then shut it down |
 | `mtxsave rename OLD NEW` | Rename a stopped project |
 | `mtxsave delete NAME` | Delete a stopped project and its snapshots |
 
@@ -60,7 +61,7 @@ pane = npm run dev
 pane = npm test -- --watch
 ```
 
-Apply changes with `mtxsave kill NAME`, then `mtxsave open NAME --fresh`.
+Apply changes with `mtxsave stop NAME`, then `mtxsave open NAME --fresh`.
 
 See the [reference](docs/reference.md) for all options, alerts, autosave, and
 shell completion.
