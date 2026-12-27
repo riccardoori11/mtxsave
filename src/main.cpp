@@ -299,11 +299,39 @@ ServerState server_state(const std::string& name, std::chrono::milliseconds time
 std::string describe(const std::vector<RingingWindow>& windows) {
     return windows.front().name + (windows.size() > 1 ? " +" + std::to_string(windows.size() - 1) : "") + " needs you";
 }
-// Best effort, as hooks beside the user's own need tmux 3.0.
-void configure_alerts(const std::string& name) {
+std::string server_option(const std::string& name, const std::string& option) {
+    auto value = tmux(name, {"show-options", "-gqv", option}, OutputCapture::complete).output;
+    while (!value.empty() && value.back() == '\n') value.pop_back();
+    return value;
+}
+// Runs commands separated by ";" together, or in a few parts if they are longer than
+// the 16 KB that tmux accepts at once. Stops at the first part that fails.
+ProcessResult tmux_together(const std::string& name, const std::vector<std::string>& commands) {
+    std::vector<std::string> part;
+    std::size_t length = 0;
+    for (auto start = commands.begin(); start != commands.end();) {
+        const auto end = std::find(start, commands.end(), ";");
+        std::size_t size = 2;
+        for (auto argument = start; argument != end; ++argument) size += argument->size() + 1;
+        if (!part.empty() && length + size > 12000) {
+            if (auto result = tmux(name, part); result.exit_code != 0) return result;
+            part.clear();
+            length = 0;
+        }
+        if (!part.empty()) part.push_back(";");
+        part.insert(part.end(), start, end);
+        length += size;
+        start = end == commands.end() ? end : end + 1;
+    }
+    return tmux(name, part);
+}
+// Best effort, as hooks beside the user's own need tmux 3.0. `status` and `length`
+// are the values of status-right and status-right-length.
+void configure_alerts(const std::string& name, const std::string& status, const std::string& length) {
     const auto refresh = "run-shell -b " + tmux_quote(format_escape(own_command()) + " alerts >/dev/null 2>&1 || true");
+    std::vector<std::string> setup{"set-option", "-g", configured_option, "1"};
     const auto hook = [&](const std::string& event, const std::string& condition) {
-        (void)tmux(name, {"set-hook", "-g", event + alert_hook_index, "if-shell -F " + tmux_quote(condition) + " " + tmux_quote(refresh)});
+        setup.insert(setup.end(), {";", "set-hook", "-g", event + alert_hook_index, "if-shell -F " + tmux_quote(condition) + " " + tmux_quote(refresh)});
     };
     const std::string ringing = std::string("#{") + ringing_option + "}";
     // A program can ring many times a second. Only the first one is news.
@@ -312,16 +340,11 @@ void configure_alerts(const std::string& name) {
     for (const char* event : {"client-session-changed", "session-window-changed", "window-unlinked"})
         hook(event, "#{&&:" + ringing + ",#{!=:" + ringing + "," + rings_format + "}}");
 
-    (void)tmux(name, {"set-option", "-g", configured_option, "1"});
-
     // Leave the status line alone if the user's tmux.conf already places the alerts.
-    const auto status = tmux(name, {"show-options", "-gv", "status-right"}, OutputCapture::complete);
-    const auto length = tmux(name, {"show-options", "-gv", "status-right-length"}, OutputCapture::complete);
-    if (status.exit_code != 0 || length.exit_code != 0 || status.output.find(alerts_option) != std::string::npos) return;
-    auto text = status.output;
-    while (!text.empty() && text.back() == '\n') text.pop_back();
-    (void)tmux(name, {"set-option", "-g", "status-right", std::string("#{") + alerts_option + "}" + text, ";",
-                      "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.output.c_str()) + 40)});
+    if (!length.empty() && status.find(alerts_option) == std::string::npos)
+        setup.insert(setup.end(), {";", "set-option", "-g", "status-right", argument_escape(std::string("#{") + alerts_option + "}" + status), ";",
+                                   "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.c_str()) + 40)});
+    (void)tmux_together(name, setup);
 }
 void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answer_time) {
     // One at a time, so the last to finish has seen the newest state.
@@ -333,7 +356,7 @@ void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answ
         if (!state.running) continue;
         active.emplace_back(name, state.alerts);
         // A project that has been running since before mtxsave had alerts.
-        if (!state.alerts_configured) configure_alerts(name);
+        if (!state.alerts_configured) configure_alerts(name, server_option(name, "status-right"), server_option(name, "status-right-length"));
         if (!state.ringing.empty()) ringing.push_back(name);
     }
     for (const auto& [name, shown] : active) {
@@ -357,11 +380,6 @@ void prepare_snapshot_directory(const Paths& paths, const std::string& name) {
 // Set while a server is being filled. One that still has it was interrupted
 // half-way, so it must be neither used nor saved.
 constexpr const char* starting_option = "@mtxsave_starting";
-std::string server_option(const std::string& name, const std::string& option) {
-    auto value = tmux(name, {"show-options", "-gqv", option}, OutputCapture::complete).output;
-    while (!value.empty() && value.back() == '\n') value.pop_back();
-    return value;
-}
 void prepare_config(const Paths& paths, const Project& project) {
     prepare_snapshot_directory(paths, project.name);
     const auto dir = paths.project_state(project.name);
@@ -376,48 +394,6 @@ void prepare_config(const Paths& paths, const Project& project) {
     std::error_code ignored;
     fs::remove(dir / "tmuxinator.yml", ignored);
 }
-constexpr const char* capture_option = "@resurrect-capture-pane-contents";
-void configure_server(const Paths& paths, const Project& project, const fs::path& plugin) {
-    const auto& name = project.name;
-    // All in one command, which stops at the first error. -q accepts unsetting what isn't set.
-    std::vector<std::string> setup{"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()};
-    const auto option = [&](const std::string& key, const std::string& value) {
-        setup.insert(setup.end(), {";", "set-option", value.empty() ? "-gqu" : "-g", key});
-        if (!value.empty()) setup.push_back(value);
-    };
-    for (const char* editor : {"@resurrect-strategy-vim", "@resurrect-strategy-nvim"}) option(editor, project.editor_sessions ? "session" : "");
-    option(capture_option, "off");  // mtxsave saves terminal output itself, and turns this on only to restore it.
-    auto programs = project.resurrect_processes;
-    if (project.claude_sessions && programs != ":all:" && programs != "false") programs += programs.empty() ? "claude" : " claude";
-    option("@resurrect-processes", programs);
-    const auto command = save_command(paths, name, plugin);
-    setup.insert(setup.end(), {";", "run-shell", "bash " + shell_quote((plugin / "resurrect.tmux").string()),
-                               ";", "set-hook", "-g", "client-detached", "run-shell -b " + tmux_quote(command),
-                               ";", "bind-key", "C-s", "run-shell", command + " && tmux display-message " + shell_quote("Saved " + name)});
-    tmux_check(name, setup, "Cannot configure the project's tmux server");
-    // Leave the key alone if the user's tmux.conf binds it.
-    const std::string menu_marker = " menu --client ";
-    const auto bound = tmux(name, {"list-keys", "-T", "prefix", menu_key}, OutputCapture::complete);
-    if (bound.exit_code != 0 || trim(bound.output).empty() || bound.output.find(menu_marker) != std::string::npos)
-        // run-shell drops stderr, and would add its own message for a failed command.
-        tmux_check(name, {"bind-key", menu_key, "run-shell", "-b",
-                          format_escape(own_command()) + menu_marker + "'#{client_name}' 2>&1 || true"},
-                   "Cannot configure project menu shortcut");
-    const std::string back_marker = " open - --client ";
-    const auto back = tmux(name, {"list-keys", "-T", "prefix", back_key}, OutputCapture::complete);
-    if (back.output.find("switch-client -l") != std::string::npos || back.output.find(back_marker) != std::string::npos)
-        tmux_check(name, {"bind-key", back_key, "run-shell", "-b",
-                          format_escape(own_command()) + back_marker + "'#{client_name}' 2>&1 || true"},
-                   "Cannot configure the shortcut for going back");
-    configure_alerts(name);
-}
-Environment plugin_environment(const std::string& name) {
-    const auto context = tmux(name, {"display-message", "-p", "#{socket_path},#{pid},0"}, OutputCapture::complete);
-    check(context, "Cannot identify project tmux server");
-    const auto pane = tmux(name, {"display-message", "-p", "#{pane_id}"}, OutputCapture::complete);
-    check(pane, "Cannot identify active pane");
-    return {{"TMUX", trim(context.output)}, {"TMUX_PANE", trim(pane.output)}};
-}
 std::vector<std::string> split_tabs(const std::string& line) {
     std::vector<std::string> fields;
     std::size_t start = 0;
@@ -428,6 +404,92 @@ std::vector<std::string> split_tabs(const std::string& line) {
         start = end + 1;
     }
     return fields;
+}
+constexpr const char* capture_option = "@resurrect-capture-pane-contents";
+// What opening a project needs to know about its server, asked in one command.
+struct ServerSettings {
+    bool running{false}, starting{false}, replaying{false}, own_plugin_keys{false};
+    bool bell{false}, attached{false};  // Of the current window and session.
+    std::string status, status_length;
+    std::map<std::string, std::string> keys;  // The user's commands after the prefix key.
+    std::vector<std::string> ringing;         // Ids of windows.
+};
+ServerSettings server_settings(const std::string& name) {
+    ServerSettings settings;
+    if (!may_be_running(name)) return settings;
+    const std::string separator = "mtxsave-" + std::to_string(std::random_device{}());
+    // Without any keys the last one fails, so only what it printed counts.
+    const auto result = tmux(name, {
+        "display-message", "-p", std::string("server\t#{") + starting_option + "}\t#{@mtxsave_default_command}\t#{@resurrect-save}#{@resurrect-restore}\t"
+            "#{window_bell_flag}\t#{session_attached}", ";",
+        "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id}", ";", "display-message", "-p", separator, ";",
+        "show-options", "-gv", "status-right-length", ";", "show-options", "-gv", "status-right", ";", "display-message", "-p", separator, ";",
+        "if-shell", "-F", "1", "list-keys -T prefix"}, OutputCapture::complete);  // By itself, list-keys would start a server.
+    std::istringstream lines(result.output);
+    std::string line;
+    std::getline(lines, line);
+    const auto fields = split_tabs(line);
+    if (fields.size() != 6 || fields[0] != "server") return settings;
+    settings.running = true;
+    settings.starting = !fields[1].empty();
+    settings.replaying = !fields[2].empty();
+    settings.own_plugin_keys = !fields[3].empty();
+    settings.bell = fields[4] == "1";
+    settings.attached = fields[5] != "0";
+    while (std::getline(lines, line) && line != separator)
+        if (line.starts_with("1 ")) settings.ringing.push_back(line.substr(2));
+    std::getline(lines, settings.status_length);
+    while (std::getline(lines, line) && line != separator) settings.status += (settings.status.empty() ? "" : "\n") + line;
+    while (std::getline(lines, line)) {  // bind-key [-r] -T prefix KEY COMMAND
+        std::istringstream words(line);
+        std::string word, key;
+        while (words >> word && word != "prefix") {}
+        if (words >> key) std::getline(words >> std::ws, settings.keys[key]);
+    }
+    return settings;
+}
+void configure_server(const Paths& paths, const Project& project, const fs::path& plugin, const ServerSettings& found) {
+    const auto& name = project.name;
+    // All in one command, which stops at the first error. -q accepts unsetting what isn't set.
+    std::vector<std::string> setup{"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()};
+    const auto option = [&](const std::string& key, const std::string& value) {
+        setup.insert(setup.end(), {";", "set-option", value.empty() ? "-gqu" : "-g", key});
+        if (!value.empty()) setup.push_back(argument_escape(value));
+    };
+    for (const char* editor : {"@resurrect-strategy-vim", "@resurrect-strategy-nvim"}) option(editor, project.editor_sessions ? "session" : "");
+    option(capture_option, "off");  // mtxsave saves terminal output itself, and turns this on only to restore it.
+    auto programs = project.resurrect_processes;
+    if (project.claude_sessions && programs != ":all:" && programs != "false") programs += programs.empty() ? "claude" : " claude";
+    option("@resurrect-processes", programs);
+    const auto command = save_command(paths, name, plugin);
+    const auto scripts = plugin / "scripts";
+    if (plugin == bundled_plugin() && !found.own_plugin_keys) {
+        // What the plugin's own setup does, which starts a dozen processes. Its key for saving is replaced below.
+        setup.insert(setup.end(), {";", "bind-key", "C-r", "run-shell", argument_escape((scripts / "restore.sh").string()),
+                                   ";", "set-option", "-gq", "@resurrect-strategy-irb", "default_strategy",
+                                   ";", "set-option", "-gq", "@resurrect-strategy-mosh-client", "default_strategy",
+                                   ";", "set-option", "-gq", "@resurrect-save-script-path", argument_escape((scripts / "save.sh").string()),
+                                   ";", "set-option", "-gq", "@resurrect-restore-script-path", argument_escape((scripts / "restore.sh").string())});
+    } else setup.insert(setup.end(), {";", "run-shell", "bash " + shell_quote((plugin / "resurrect.tmux").string())});
+    setup.insert(setup.end(), {";", "set-hook", "-g", "client-detached", "run-shell -b " + tmux_quote(command),
+                               ";", "bind-key", "C-s", "run-shell", command + " && tmux display-message " + shell_quote("Saved " + name)});
+    // Leave the key alone if the user's tmux.conf binds it.
+    const auto bound = [&](const char* key) { const auto at = found.keys.find(key); return at == found.keys.end() ? std::string{} : at->second; };
+    const std::string menu_marker = " menu --client ", back_marker = " open - --client ";
+    // run-shell drops stderr, and would add its own message for a failed command.
+    if (const auto menu = bound(menu_key); menu.empty() || menu.find(menu_marker) != std::string::npos)
+        setup.insert(setup.end(), {";", "bind-key", menu_key, "run-shell", "-b", format_escape(own_command()) + menu_marker + "'#{client_name}' 2>&1 || true"});
+    if (const auto back = bound(back_key); back.find("switch-client -l") != std::string::npos || back.find(back_marker) != std::string::npos)
+        setup.insert(setup.end(), {";", "bind-key", back_key, "run-shell", "-b", format_escape(own_command()) + back_marker + "'#{client_name}' 2>&1 || true"});
+    check(tmux_together(name, setup), "Cannot configure the project's tmux server");
+    configure_alerts(name, found.status, found.status_length);
+}
+Environment plugin_environment(const std::string& name) {
+    const auto context = tmux(name, {"display-message", "-p", "#{socket_path},#{pid},0"}, OutputCapture::complete);
+    check(context, "Cannot identify project tmux server");
+    const auto pane = tmux(name, {"display-message", "-p", "#{pane_id}"}, OutputCapture::complete);
+    check(pane, "Cannot identify active pane");
+    return {{"TMUX", trim(context.output)}, {"TMUX_PANE", trim(pane.output)}};
 }
 // Quotes an argument only if a shell would change it, so that commands stay readable.
 std::string quote_if_needed(const std::string& argument) {
@@ -1901,16 +1963,19 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
         }
         const auto plugin = require_plugin();
         prepare_config(paths, project);
-        if (running(name) && !server_option(name, starting_option).empty())
+        auto found = server_settings(name);
+        if (found.running && found.starting) {
             tmux_check(name, {"kill-server"}, "Cannot stop a tmux server that was interrupted while starting");
-        if (running(name)) {
-            reset_output_options(name);
-            configure_server(paths, project, plugin);
+            // Until it has gone, a new one can't start.
+            for (int i = 0; i < 500 && may_be_running(name); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            found.running = false;
+        }
+        if (found.running) {
+            if (found.replaying) reset_output_options(name);
+            configure_server(paths, project, plugin, found);
             // Go to the window that rang, unless someone is using the project in another terminal.
-            const auto rang = server_state(name).ringing;
-            const auto state = tmux(name, {"display-message", "-p", "#{window_bell_flag} #{session_attached}"}, OutputCapture::complete);
-            if (!no_attach && !rang.empty() && trim(state.output) == "0 0")
-                (void)tmux(name, {"select-window", "-t", rang.front().id});
+            if (!no_attach && !found.ringing.empty() && !found.bell && !found.attached)
+                (void)tmux(name, {"select-window", "-t", found.ringing.front()});
             std::cout << "Reusing running project " << name << "\n";
         } else {
             const auto last = paths.snapshots(name) / "last";
@@ -1940,7 +2005,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
                                "Cannot start restoration server");
                 }
                 try {
-                    configure_server(paths, project, plugin);
+                    configure_server(paths, project, plugin, server_settings(name));
                     restore_snapshot(paths, project, plugin, expected.size());
                     if (live_panes(name, last) != expected)
                         throw std::runtime_error("Restoration did not recreate the saved panes. The snapshot was left untouched.");
@@ -1957,7 +2022,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
             } else {
                 try {
                     create_workspace(paths, project);
-                    configure_server(paths, project, plugin);
+                    configure_server(paths, project, plugin, server_settings(name));
                 } catch (...) {
                     (void)tmux(name, {"kill-server"});
                     throw;
