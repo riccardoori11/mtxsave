@@ -34,10 +34,13 @@ jobs:
     steps:
       - name: Install build tools
         run: |
+          # Everything needed is in "main", so skip the other package lists.
+          sed -i '/universe\|multiverse/d; s/ restricted//' /etc/apt/sources.list
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            g++ make git ca-certificates
+            g++ make
 
+      # Without git, this downloads the files through GitHub's API.
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
