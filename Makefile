@@ -3,14 +3,30 @@ CPPFLAGS += -Iinclude
 CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 PREFIX ?= $(HOME)/.local
 SOURCES := src/main.cpp src/picker.cpp src/process.cpp src/project.cpp
-HEADERS := $(wildcard include/work/*.hpp)
+OBJECTS := $(SOURCES:src/%.cpp=build/%.o)
 
-.PHONY: all install clean
+.PHONY: all install clean FORCE
 all: build/mtxsave
 
-build/mtxsave: $(SOURCES) $(HEADERS)
-	mkdir -p build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SOURCES) $(LDFLAGS) -o $@
+build/mtxsave: $(OBJECTS) build/flags/LDFLAGS
+	$(CXX) $(CXXFLAGS) $(OBJECTS) $(LDFLAGS) -o $@
+
+build/%.o: src/%.cpp Makefile build/flags/CXX build/flags/CPPFLAGS build/flags/CXXFLAGS
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(OBJECTS:.o=.d)
+
+# build/flags holds the flags last built with, so that changing one rebuilds.
+# A plain `make install` reuses them, unless the Makefile has changed since.
+FLAGS := CXX CPPFLAGS CXXFLAGS LDFLAGS
+built = $(file <build/flags/$1)
+ifeq ($(MAKECMDGOALS)$(shell [ build/mtxsave -nt Makefile ] && echo /built),install/built)
+$(foreach flag,$(FLAGS),$(if $(wildcard build/flags/$(flag)),$(eval $(flag) := $$(call built,$(flag)))))
+endif
+$(foreach flag,$(FLAGS),$(if $(findstring |$($(flag))|,|$(call built,$(flag))|),,$(eval build/flags/$(flag): FORCE)))
+build/flags/%:
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(subst ','\'',$($*))' >$@
 
 install: build/mtxsave
 	install -d "$(DESTDIR)$(PREFIX)/bin"
