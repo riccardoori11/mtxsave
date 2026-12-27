@@ -1,6 +1,6 @@
 CXX ?= g++
 CPPFLAGS += -Iinclude
-CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Wconversion -Wshadow
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 PREFIX ?= $(HOME)/.local
 SOURCES := src/main.cpp src/picker.cpp src/process.cpp src/project.cpp
 HEADERS := $(wildcard include/work/*.hpp)
