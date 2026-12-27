@@ -618,12 +618,15 @@ std::string switch_command(const std::string& from, const std::string& to, bool 
 }
 // Moves the client this was run from to another project. Its detach hook saves
 // the project it leaves, which keeps running.
-void switch_project(const Paths& paths, const std::string& from, const std::string& to, bool fresh) {
+void switch_project(const Paths& paths, const std::string& from, const std::string& to, bool fresh,
+                    const std::string& client = "") {
     if (from == to) { std::cout << "Already in " << to << "\n"; return; }
     // Report what can be checked now, while the current project is still on screen.
     (void)read_project(paths, to);
     (void)require_plugin();
-    check(run({"tmux", "detach-client", "-E", switch_command(from, to, fresh)}), "Cannot switch to " + to);
+    std::vector<std::string> args{"tmux", "detach-client", "-E", switch_command(from, to, fresh)};
+    if (!client.empty()) args.insert(args.end(), {"-t", client});
+    check(run(args), "Cannot switch to " + to);
 }
 void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh) {
     validate_name(name);
@@ -727,6 +730,105 @@ void list_projects(const Paths& paths) {
         std::cout << "\n";
     }
 }
+void create_project(const Paths& paths, const std::string& name, fs::path root) {
+    validate_name(name);
+    if (!fs::is_directory(root)) throw std::runtime_error("Project root does not exist: " + root.string());
+    root = fs::canonical(root);
+    if (root.string().find_first_of("\r\n") != std::string::npos)
+        throw std::runtime_error("Project root cannot contain a newline.");
+    if (trim(root.string()) != root.string())
+        throw std::runtime_error("Project root cannot end in whitespace; project configuration values are trimmed.");
+    ProjectLock lock(paths, name);
+    if (fs::exists(paths.project(name))) throw std::runtime_error("Project already exists: " + name + ". Existing configuration was left untouched.");
+    write_atomic(paths.project(name), project_template(root));
+}
+// Puts backslashes before spaces and other special characters, the way Bash's
+// Tab completion writes them. Bytes above ASCII belong to UTF-8 letters.
+std::string backslash_escape(const std::string& text) {
+    std::string result;
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 128 && !std::isalnum(byte) && std::string("/._-~+,:@%=").find(c) == std::string::npos) result += '\\';
+        result += c;
+    }
+    return result;
+}
+// Asks for a line of input, starting from `initial`. Bash reads it, for line
+// editing and Tab completion of paths. Without -r it removes the backslashes
+// that completion adds. Returns nothing on Ctrl-C or Ctrl-D.
+std::optional<std::string> ask(const Paths& paths, const std::string& prompt, const std::string& initial) {
+    const auto file = paths.state / ("answer-" + std::to_string(::getpid()));
+    fs::create_directories(paths.state);
+    const auto result = run({"bash", "-c", "IFS= read -e -p \"$1\" -i \"$2\" answer && printf %s \"$answer\" > \"$3\"",
+                             "bash", prompt, backslash_escape(initial), file.string()}, OutputCapture::inherit);
+    std::optional<std::string> answer;
+    if (result.exit_code == 0) answer = trim(read_file(file));
+    std::error_code ignored;
+    fs::remove(file, ignored);
+    return answer;
+}
+// Creates a project by asking for its directory and name, then opens it.
+void new_project(const Paths& paths, const std::string& client, mode_t user_umask) {
+    require_executable("bash");
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
+        throw std::runtime_error("This asks questions, so it needs a terminal. Use mtxsave init NAME --root DIRECTORY instead.");
+    const auto current = enclosing_project();
+    if (const char* value = std::getenv("TMUX"); value && *value && !current)
+        throw std::runtime_error("This tmux server doesn't belong to mtxsave. Run this from a regular terminal, or from inside a project.");
+    // Ctrl-C cancels the question. Children don't inherit a handler, so it still stops them.
+    std::signal(SIGINT, [](int) {});
+    const auto cancelled = [] { std::cout << "\nNothing was created.\n"; };
+
+    std::cout << "Create a project (Tab completes paths, Ctrl-C cancels)\n\n";
+    fs::path root;
+    std::string typed = fs::current_path().string();
+    if (typed.back() != '/') typed += '/';
+    for (;;) {
+        std::cout.flush();
+        const auto answer = ask(paths, "Directory: ", typed);
+        if (!answer) return cancelled();
+        if (answer->empty()) continue;
+        typed = *answer;
+        root = typed;
+        if (typed == "~" || typed.starts_with("~/"))
+            root = fs::path(std::getenv("HOME")) / (typed.size() > 2 ? typed.substr(2) : "");
+        root = fs::absolute(root).lexically_normal();
+        std::error_code error;
+        if (fs::is_directory(root, error)) break;
+        if (fs::exists(root, error)) { std::cout << "That is not a directory.\n"; continue; }
+        const auto create = ask(paths, "It doesn't exist. Create it? [y/n] ", "");
+        if (!create) return cancelled();
+        if (*create != "y" && *create != "Y" && *create != "yes") continue;
+        // The program's own files are private, but this folder is the user's.
+        const auto private_umask = ::umask(user_umask);
+        fs::create_directories(root, error);
+        ::umask(private_umask);
+        if (!error) break;
+        std::cout << "Cannot create it: " << error.message() << "\n";
+    }
+    root = fs::canonical(root);
+    // Suggest the folder's name, without characters that names can't have.
+    std::string name;
+    for (const char c : root.filename().string()) {
+        const bool valid = is_valid_name("a" + std::string(1, c));
+        if (valid && !(name.empty() && (c == '-' || c == '_'))) name += c;
+        else if (!valid && !name.empty() && name.back() != '-') name += '-';
+    }
+    name = name.substr(0, 48);
+    while (!name.empty() && name.back() == '-') name.pop_back();
+    for (;;) {
+        std::cout.flush();
+        const auto answer = ask(paths, "Name: ", name);
+        if (!answer) return cancelled();
+        if (answer->empty()) continue;
+        name = *answer;
+        try { create_project(paths, name, root); break; }
+        catch (const std::exception& error) { std::cout << error.what() << "\n"; }
+    }
+    std::signal(SIGINT, SIG_DFL);
+    if (current) switch_project(paths, *current, name, false, client);
+    else open_project(paths, name, false, false);
+}
 // Shows a tmux menu of the other projects in the client the menu was asked for.
 void show_menu(const Paths& paths, std::string client) {
     const auto current = enclosing_project();
@@ -739,11 +841,17 @@ void show_menu(const Paths& paths, std::string client) {
     };
     if (client.empty()) client = query({"tmux", "display-message", "-p", "#{client_name}"});
     // Not display-message -c CLIENT: tmux 3.2 rejects its argument.
-    int height = 0;
-    std::istringstream clients(query({"tmux", "list-clients", "-F", "#{client_height} #{client_name}"}));
-    for (std::string line; std::getline(clients, line);)
-        if (const auto space = line.find(' '); space != std::string::npos && line.substr(space + 1) == client)
-            height = std::atoi(line.c_str());
+    int width = 0, height = 0;
+    std::istringstream clients(query({"tmux", "list-clients", "-F", "#{client_width} #{client_height} #{client_name}"}));
+    for (std::string line; std::getline(clients, line);) {
+        std::istringstream fields(line);
+        int client_width = 0, client_height = 0;
+        std::string client_name;
+        if (fields >> client_width >> client_height && std::getline(fields >> std::ws, client_name) && client_name == client) {
+            width = client_width;
+            height = client_height;
+        }
+    }
     if (height == 0) throw std::runtime_error("No terminal is attached to show the menu in.");
 
     struct Entry { std::string name, state; };
@@ -755,11 +863,14 @@ void show_menu(const Paths& paths, std::string client) {
                                  : fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured"});
         name_width = std::max(name_width, name.size());
     }
-    if (entries.empty()) throw std::runtime_error("There are no other projects. Create one with: mtxsave init NAME --root DIRECTORY");
+    // Creating a project needs a popup, which tmux has had since 3.2.
+    const bool can_create = query({"tmux", "list-commands"}).find("display-popup") != std::string::npos;
+    if (entries.empty() && !can_create) throw std::runtime_error("There are no other projects. Create one with: mtxsave init NAME --root DIRECTORY");
     std::stable_partition(entries.begin(), entries.end(), [](const Entry& entry) { return entry.state == "running"; });
 
     // tmux doesn't scroll menus, and shows nothing at all when one doesn't fit.
-    const std::size_t lines = static_cast<std::size_t>(std::max(height, 5)) - 3;
+    // The status line, the borders, and the separator and item for creating a project take up space.
+    const auto lines = static_cast<std::size_t>(std::max(height - 3 - (can_create ? 2 : 0), 1));
     std::size_t hidden = 0;
     if (entries.size() > lines) {
         hidden = entries.size() - (lines - 1);
@@ -775,12 +886,21 @@ void show_menu(const Paths& paths, std::string client) {
     }
     // A leading - makes the line unselectable.
     if (hidden) args.insert(args.end(), {"-" + std::to_string(hidden) + " more: mtxsave open NAME", "", ""});
+    if (can_create) {
+        if (!entries.empty() || hidden) args.push_back("");  // A separator.
+        // -EE keeps the popup open if creating fails, so the error can be read.
+        const auto command = "display-popup -EE -w " + std::to_string(std::clamp(width - 2, 1, 76)) +
+            " -h " + std::to_string(std::clamp(height - 2, 1, 12)) + " -d \"#{pane_current_path}\" " +
+            tmux_quote("exec " + format_escape(own_command()) + " new --client " + shell_quote(client));
+        args.insert(args.end(), {"Create project", "c", format_escape(command)});
+    }
     check(run(args), "Cannot show the project menu (it needs tmux 3.0 or newer)");
 }
 void help() {
     std::cout <<
         "mtxsave " << version << " — per-project tmux workspaces that survive reboots\n\n"
         "  mtxsave                               Open the most recent project\n"
+        "  mtxsave new                           Create a project step by step, then open it\n"
         "  mtxsave init NAME [--root DIRECTORY]  Create a project configuration\n"
         "  mtxsave open [NAME] [--no-attach] [--fresh]\n"
         "                                        Reconnect, restore, or create, then attach.\n"
@@ -880,7 +1000,7 @@ void ensure_utf8_locale() {
     if (!is_utf8(ctype && *ctype ? ctype : lang)) ::setenv("LC_CTYPE", "C.UTF-8", 1);
 }
 int main_impl(int argc, char** argv) {
-    ::umask(0077);
+    const auto user_umask = ::umask(0077);
     ensure_utf8_locale();
     if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "help")) { help(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "--version") { std::cout << "mtxsave " << version << "\n"; return 0; }
@@ -912,6 +1032,12 @@ int main_impl(int argc, char** argv) {
         show_menu(paths, with_client ? argv[3] : "");
         return 0;
     }
+    if (command == "new") {
+        const bool with_client = argc == 4 && std::string(argv[2]) == "--client";
+        if (argc != 2 && !with_client) throw std::runtime_error("Usage: mtxsave new");
+        new_project(paths, with_client ? argv[3] : "", user_umask);
+        return 0;
+    }
     if (command == "init") {
         if (argc < 3) throw std::runtime_error("Usage: mtxsave init NAME [--root DIRECTORY]");
         const std::string name(argv[2]);
@@ -919,15 +1045,7 @@ int main_impl(int argc, char** argv) {
         fs::path root = fs::current_path();
         if (argc == 5 && std::string(argv[3]) == "--root") root = fs::absolute(argv[4]);
         else if (argc != 3) throw std::runtime_error("Usage: mtxsave init NAME [--root DIRECTORY]");
-        if (!fs::is_directory(root)) throw std::runtime_error("Project root does not exist: " + root.string());
-        root = fs::canonical(root);
-        if (root.string().find_first_of("\r\n") != std::string::npos)
-            throw std::runtime_error("Project root cannot contain a newline.");
-        if (trim(root.string()) != root.string())
-            throw std::runtime_error("Project root cannot end in whitespace; project configuration values are trimmed.");
-        ProjectLock lock(paths, name);
-        if (fs::exists(paths.project(name))) throw std::runtime_error("Project already exists: " + name + ". Existing configuration was left untouched.");
-        write_atomic(paths.project(name), project_template(root));
+        create_project(paths, name, root);
         std::cout << "Created " << name << "\nEdit: " << paths.project(name).string()
                   << "\nOpen: mtxsave open " << name << "\n";
         return 0;

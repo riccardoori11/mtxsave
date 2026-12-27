@@ -48,6 +48,9 @@ Inside a project, press `prefix C-p` for a menu of your other projects, or run
 `mtxsave open NAME`. Your terminal moves to that project, and the one you leave
 is saved and keeps running.
 
+**Create project** at the bottom of the menu asks for a directory and a name,
+then moves you to the new project.
+
 To use another key, add this to `~/.config/mtxsave/tmux.conf`:
 
 ```tmux
@@ -55,7 +58,7 @@ bind g run-shell -b 'mtxsave menu 2>&1'
 ```
 
 mtxsave leaves `prefix C-p` alone if you bind it yourself. The menu needs tmux
-3.0 or newer.
+3.0 or newer, and creating a project from it needs 3.2.
 
 ## Commands
 
@@ -64,6 +67,7 @@ mtxsave leaves `prefix C-p` alone if you bind it yourself. The menu needs tmux
 | `mtxsave open [NAME] [--fresh] [--no-attach]` | Reconnect, restore, or create, then attach |
 | `mtxsave` | Open the most recent project |
 | `mtxsave menu` | Pick a project to switch to, from inside one |
+| `mtxsave new` | Create a project step by step, then open it |
 | `mtxsave init NAME [--root DIR]` | Create a project |
 | `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
 | `mtxsave kill [NAME]` | Stop a project without saving |

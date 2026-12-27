@@ -32,6 +32,7 @@ _mtxsave() {
         'menu:pick a project to switch to, from inside one'
         'save:save a running project'
         'kill:stop a project server without saving'
+        'new:create a project step by step, then open it'
         'init:create a project configuration'
         'rename:rename a stopped project'
         'delete:delete a project configuration'

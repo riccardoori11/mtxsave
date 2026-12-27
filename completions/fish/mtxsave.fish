@@ -29,7 +29,7 @@ function __mtxsave_wants_project
     return 0
 end
 
-set -l commands open menu save kill init rename delete list config help
+set -l commands open menu save kill new init rename delete list config help
 
 complete -c mtxsave -f
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -l help -d 'Show help'
@@ -38,6 +38,7 @@ complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a open -d 'R
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a menu -d 'Pick a project to switch to, from inside one'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a save -d 'Save a running project'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a kill -d 'Stop a project server without saving'
+complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a new -d 'Create a project step by step, then open it'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a init -d 'Create a project configuration'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a rename -d 'Rename a stopped project'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a delete -d 'Delete a project configuration'
