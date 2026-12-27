@@ -236,10 +236,13 @@ public:
 
     PickerChoice run() {
         Keys keys;
-        auto refreshed = Clock::now();
+        auto refreshed = Clock::now(), used = refreshed;
         for (;;) {
             draw();
-            auto key = keys.next(500);
+            // Slow down when the menu was left open.
+            const bool idle = Clock::now() - used > std::chrono::seconds(30);
+            auto key = keys.next(idle ? 5000 : 500);
+            if (key.type != Key::Type::none) used = Clock::now();
             // Handle everything typed so far before drawing again.
             for (;; key = keys.next(0)) {
                 if (const auto choice = handle(key)) return *choice;
