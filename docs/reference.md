@@ -69,12 +69,13 @@ Projects that need you come first, then running ones.
 
 | Key | |
 | --- | --- |
-| Letters | Search; `dst` finds `docs-site` |
-| `1` to `9` | Open that project (before you start a search) |
-| Up, Down, or `C-p`, `C-n` | Move; Up from the top goes to **Create project** |
-| Enter, or a click | Open |
-| `C-u` | Clear the search |
-| Escape | Close |
+| `j` `k`, arrows, or `C-n` `C-p` | Move |
+| `gg` `G`, `C-d` `C-u` | First or last, half a page down or up |
+| Enter, `l`, or a click | Open |
+| `1` to `9` | Open that project |
+| `/` | Search; `dst` finds `docs-site`. Enter opens the best match, Escape goes back to moving |
+| `c` | Create a project |
+| `q` or Escape | Close (Escape first clears a search) |
 
 In terminals narrower than about 80 columns there is no preview.
 

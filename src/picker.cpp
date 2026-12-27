@@ -17,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#include <utility>
 
 namespace work {
 namespace {
@@ -197,7 +198,7 @@ std::optional<int> match(const std::string& query, const std::string& name) {
 }
 
 struct Key {
-    enum class Type { none, text, up, down, page_up, page_down, enter, escape, backspace, clear, click, end } type{Type::none};
+    enum class Type { none, text, up, down, page_up, page_down, enter, escape, backspace, control, click, end } type{Type::none};
     char text{};
     int row{}, column{};
 };
@@ -213,12 +214,11 @@ public:
             case '\r': return {Key::Type::enter};
             case 0x03: return {Key::Type::escape};               // Ctrl-C
             case 0x7f: case 0x08: return {Key::Type::backspace};
-            case 0x15: case 0x17: return {Key::Type::clear};     // Ctrl-U, Ctrl-W
-            case 0x10: case 0x0b: return {Key::Type::up};        // Ctrl-P, Ctrl-K
-            case 0x0e: case 0x0a: case '\t': return {Key::Type::down};  // Ctrl-N, Ctrl-J
+            case '\t': return {Key::Type::down};
             default: break;
         }
         if (c > ' ' && c < 0x7f) return {Key::Type::text, c};
+        if (c > 0 && c < ' ') return {Key::Type::control, static_cast<char>(c + '`')};  // Ctrl-A is a, and so on.
         return {};
     }
     bool waiting() const { return !pending_.empty(); }
@@ -300,31 +300,67 @@ private:
         if (row < matches_.size()) return {Action::open, items_[matches_[row]].name};
         return {Action::create, matches_.empty() ? query_ : ""};
     }
+    void move_up(std::size_t count) { selected_ -= std::min(selected_, count); }
+    void move_down(std::size_t count) { selected_ = std::min(selected_ + count, rows() - 1); }
+    // As in Vim, keys are commands until / starts a search.
     std::optional<PickerChoice> handle(const Key& key) {
-        const auto page = static_cast<std::size_t>(std::max(list_height_, 1));
+        const auto page = static_cast<std::size_t>(std::max(list_height_, 2));
+        const bool after_g = std::exchange(after_g_, false);
         switch (key.type) {
-            case Key::Type::end: case Key::Type::escape: return PickerChoice{};
+            case Key::Type::end: return PickerChoice{};
             case Key::Type::enter: return choose(selected_);
             case Key::Type::up: selected_ = (selected_ + rows() - 1) % rows(); break;
             case Key::Type::down: selected_ = (selected_ + 1) % rows(); break;
-            case Key::Type::page_up: selected_ -= std::min(selected_, page); break;
-            case Key::Type::page_down: selected_ = std::min(selected_ + page, rows() - 1); break;
-            case Key::Type::backspace: if (!query_.empty()) { query_.pop_back(); search(); } break;
-            case Key::Type::clear: query_.clear(); search(); break;
+            case Key::Type::page_up: move_up(page); break;
+            case Key::Type::page_down: move_down(page); break;
+            case Key::Type::escape:
+                if (searching_) searching_ = false;  // Keeps the matches, to move through them.
+                else if (query_.empty()) return PickerChoice{};
+                else { query_.clear(); search(); }
+                break;
+            case Key::Type::backspace:
+                if (!searching_) break;
+                if (query_.empty()) searching_ = false;
+                else { query_.pop_back(); search(); }
+                break;
+            case Key::Type::control:
+                if (key.text == 'c') return PickerChoice{};
+                if (key.text == 'p' || key.text == 'k') return handle({Key::Type::up});
+                if (key.text == 'n' || key.text == 'j') return handle({Key::Type::down});
+                if (searching_) { if (key.text == 'u' || key.text == 'w') { query_.clear(); search(); } }
+                else if (key.text == 'u') move_up(page / 2);
+                else if (key.text == 'd') move_down(page / 2);
+                else if (key.text == 'b') move_up(page);
+                else if (key.text == 'f') move_down(page);
+                break;
             case Key::Type::text:
-                // Digits pick a project, unless a search has been started.
-                if (query_.empty() && key.text >= '1' && key.text <= '9' && static_cast<std::size_t>(key.text - '1') < matches_.size())
-                    return choose(static_cast<std::size_t>(key.text - '1'));
-                query_ += key.text;
-                search();
+                if (searching_) { query_ += key.text; search(); }
+                else return command(key.text, after_g);
                 break;
             case Key::Type::click:
                 if (key.column > list_width_) break;
+                if (key.row == 1) searching_ = true;
                 if (key.row == create_row_) return choose(matches_.size());
                 if (key.row >= 3 && key.row < 3 + list_height_)
                     if (const auto row = first_ + static_cast<std::size_t>(key.row - 3); row < matches_.size()) return choose(row);
                 break;
-            case Key::Type::none: break;
+            case Key::Type::none: after_g_ = after_g; break;
+        }
+        return std::nullopt;
+    }
+    std::optional<PickerChoice> command(char key, bool after_g) {
+        switch (key) {
+            case 'j': return handle({Key::Type::down});
+            case 'k': return handle({Key::Type::up});
+            case 'g': if (after_g) selected_ = 0; else after_g_ = true; break;
+            case 'G': selected_ = rows() - 1; break;
+            case 'l': case 'o': return choose(selected_);
+            case '/': case 'i': searching_ = true; break;
+            case 'c': return choose(matches_.size());
+            case 'q': return PickerChoice{};
+            default:
+                if (key >= '1' && key <= '9' && static_cast<std::size_t>(key - '1') < matches_.size())
+                    return choose(static_cast<std::size_t>(key - '1'));
         }
         return std::nullopt;
     }
@@ -338,7 +374,7 @@ private:
     std::string project_line(std::size_t row) const {
         const auto& item = items_[matches_[row]];
         const bool current = row == selected_;
-        const std::string number = query_.empty() && row < 9 ? std::to_string(row + 1) : " ";
+        const std::string number = !searching_ && row < 9 ? std::to_string(row + 1) : " ";
         const std::string color = item.kind == Kind::alert ? "\033[33m" : item.kind == Kind::running ? "\033[32m" : dim;
         return spread((current ? "\033[1;36m▌\033[0m " : "  ") + std::string(dim) + number + reset + "  " +
                           (current ? "\033[1m" : "") + item.name + reset,
@@ -377,7 +413,7 @@ private:
         for (int i = 0; i < list_width_ - 1; ++i) rule += "─";
         rule = dim + rule + reset;
         const auto count = std::to_string(matches_.size()) + "/" + std::to_string(items_.size());
-        put(1, spread("\033[1;36m> \033[0m" + (query_.empty() ? std::string(dim) + "Search projects" + reset : query_), dim + count, list_width_ - 1));
+        put(1, spread("\033[1;36m/ \033[0m" + (query_.empty() ? std::string(dim) + "Search projects" + reset : query_), dim + count, list_width_ - 1));
         put(2, rule);
         for (std::size_t i = 0; i < visible && first_ + i < matches_.size(); ++i) put(3 + static_cast<int>(i), project_line(first_ + i));
         if (matches_.empty()) put(3, fit(std::string(dim) + (items_.empty() ? "    No other projects yet" : "    No match"), list_width_ - 1));
@@ -385,7 +421,7 @@ private:
         const bool creating = selected_ >= matches_.size();
         put(create_row_, fit((creating ? "\033[1;36m▌\033[0;1m " : "  ") + std::string("+  Create project") +
                              (matches_.empty() && !query_.empty() ? " " + query_ : ""), list_width_ - 1));
-        if (create_row_ < height) put(height, fit(std::string(dim) + "Enter open  Esc close", list_width_ - 1));
+        if (create_row_ < height) put(height, fit(std::string(dim) + (searching_ ? "Enter open  Esc done" : "jk move  / search  q quit"), list_width_ - 1));
 
         if (preview_width > 0) {
             PickerPreview preview;
@@ -412,12 +448,13 @@ private:
         }
         shown_ = std::move(lines);
         const int cursor = std::min(3 + static_cast<int>(query_.size()), std::max(list_width_ - 1, 1));
-        write_all(output + "\033[1;" + std::to_string(cursor) + "H\033[?25h");
+        write_all(output + "\033[1;" + std::to_string(cursor) + "H" + (searching_ ? "\033[?25h" : ""));
     }
 
     std::vector<PickerItem> items_;
     const PickerSource& source_;
     std::string query_;
+    bool searching_{false}, after_g_{false};
     std::vector<std::size_t> matches_;  // Positions in items_, best first.
     std::size_t selected_{0}, first_{0};
     int height_{0}, width_{0}, list_width_{0}, list_height_{0}, create_row_{0};
