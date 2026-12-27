@@ -96,8 +96,15 @@ std::vector<std::string> tmux_args(const std::string& name, std::vector<std::str
 }
 const Environment clean_tmux{{"TMUX", std::nullopt}, {"TMUX_PANE", std::nullopt}};
 ProcessResult tmux(const std::string& name, std::vector<std::string> args,
-                   OutputCapture capture = OutputCapture::diagnostic) {
-    return run(tmux_args(name, std::move(args)), capture, clean_tmux);
+                   OutputCapture capture = OutputCapture::diagnostic, std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
+    return run(tmux_args(name, std::move(args)), capture, clean_tmux, timeout);
+}
+// A tmux server that is suspended or stuck accepts commands but never answers.
+constexpr std::chrono::milliseconds answer_time{2000};
+void require_answer(const std::string& name) {
+    if (tmux(name, {"has-session"}, OutputCapture::diagnostic, 2 * answer_time).timed_out)
+        throw std::runtime_error("The tmux server of '" + name + "' isn't responding. It may be suspended, or very busy.\n"
+                                 "To see it: pgrep -af 'tmux -L mtxsave-" + name + " '");
 }
 void require_executable(const std::string& name) {
     if (!executable(name)) throw std::runtime_error("Missing dependency: " + name + ". Install it and make sure it is on PATH.");
@@ -248,14 +255,14 @@ struct RingingWindow { std::string id, name; };
 // Whether any window rings now, which ringing_option remembers from the last time.
 constexpr const char* rings_format = "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}";
 struct ServerState {
-    bool running{false}, alerts_configured{false};
+    bool running{false}, alerts_configured{false}, stuck{false};  // Stuck: it doesn't answer.
     std::string alerts;  // The value of alerts_option.
     std::vector<RingingWindow> ringing;
 };
 // Asks everything in one command. Also updates ringing_option, in the same step so
 // that no change is missed in between, but only if it is out of date: setting an
 // option makes tmux redraw every client.
-ServerState server_state(const std::string& name) {
+ServerState server_state(const std::string& name, std::chrono::milliseconds timeout = answer_time) {
     ServerState state;
     if (!may_be_running(name)) return state;
     const std::string rings = rings_format;
@@ -263,8 +270,9 @@ ServerState server_state(const std::string& name) {
         "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
             std::string("set-option -gF ") + ringing_option + " " + tmux_quote(rings), ";",
         "display-message", "-p", std::string("#{") + configured_option + "} #{" + alerts_option + "}", ";",
-        "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}, OutputCapture::complete);
-    if (result.exit_code != 0) return state;
+        "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}, OutputCapture::complete, timeout);
+    state.stuck = result.timed_out;
+    if (result.timed_out || result.exit_code != 0) return state;
     state.running = true;
     std::istringstream lines(result.output);
     std::string line;
@@ -310,13 +318,13 @@ void configure_alerts(const std::string& name) {
     (void)tmux(name, {"set-option", "-g", "status-right", std::string("#{") + alerts_option + "}" + text, ";",
                       "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.output.c_str()) + 40)});
 }
-void refresh_alerts(const Paths& paths) {
+void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answer_time) {
     // One at a time, so the last to finish has seen the newest state.
     const FileLock lock(paths.state / "alerts.lock");
     std::vector<std::pair<std::string, std::string>> active;  // Name and the alerts it shows.
     std::vector<std::string> ringing;
     for (const auto& name : configured_projects(paths, false)) {
-        const auto state = server_state(name);
+        const auto state = server_state(name, timeout);
         if (!state.running) continue;
         active.emplace_back(name, state.alerts);
         // A project that has been running since before mtxsave had alerts.
@@ -331,8 +339,8 @@ void refresh_alerts(const Paths& paths) {
     }
 }
 // Alerts are an extra: failing to update them must not fail the command.
-void try_refresh_alerts(const Paths& paths) {
-    try { refresh_alerts(paths); } catch (const std::exception&) {}
+void try_refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answer_time) {
+    try { refresh_alerts(paths, timeout); } catch (const std::exception&) {}
 }
 void prepare_snapshot_directory(const Paths& paths, const std::string& name) {
     const auto snapshot_path = paths.snapshots(name).string();
@@ -1810,6 +1818,7 @@ void switch_project(const Paths& paths, const std::string& from, const std::stri
     // Report what can be checked now, while the current project is still on screen.
     (void)read_project(paths, to);
     (void)require_plugin();
+    require_answer(to);
     std::vector<std::string> args{"tmux", "detach-client", "-E", switch_command(from, to, fresh)};
     if (!client.empty()) args.insert(args.end(), {"-t", client});
     check(run(args), "Cannot switch to " + to);
@@ -1874,6 +1883,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
     }
     // Check before locking, which creates the state folder, so a typo leaves nothing behind.
     (void)existing_project_file(paths, name);
+    if (executable("tmux")) require_answer(name);
     {
         ProjectLock lock(paths, name);
         const auto project = read_project(paths, name);
@@ -1989,7 +1999,7 @@ void list_projects(const Paths& paths) {
     for (const auto& name : names) {
         const auto state = has_tmux ? server_state(name) : ServerState{};
         const bool snapshot = fs::is_regular_file(paths.snapshots(name) / "last");
-        std::cout << name << "\t" << (state.running ? "running" : snapshot ? "saved" : "configured");
+        std::cout << name << "\t" << (state.running ? "running" : state.stuck ? "not responding" : snapshot ? "saved" : "configured");
         if (!state.ringing.empty()) std::cout << "\t" << describe(state.ringing);
         if (!has_tmux) std::cout << " (tmux unavailable)";
         std::cout << "\n";
@@ -2377,7 +2387,14 @@ bool has_server(const std::string& name) {
     return answers;
 }
 PickerItem picker_item(const Paths& paths, const std::string& name) {
-    if (const auto state = server_state(name); state.running) {
+    // One that is stuck would hold up the menu each time, so ask it less often.
+    static std::map<std::string, std::chrono::steady_clock::time_point> ask_again;
+    const PickerItem stuck{name, "not responding", PickerItem::Kind::stuck};
+    const auto now = std::chrono::steady_clock::now();
+    if (const auto found = ask_again.find(name); found != ask_again.end() && now < found->second) return stuck;
+    const auto state = server_state(name, std::chrono::milliseconds(700));
+    if (state.stuck) { ask_again[name] = now + std::chrono::seconds(10); return stuck; }
+    if (state.running) {
         if (!state.ringing.empty()) return {name, describe(state.ringing), PickerItem::Kind::alert};
         return {name, "running", PickerItem::Kind::running};
     }
@@ -2388,7 +2405,8 @@ PickerItem picker_item(const Paths& paths, const std::string& name) {
 // The window that opening the project would show: one that rang, or the active one.
 PickerPreview running_preview(const std::string& name) {
     const auto result = tmux(name, {"list-windows", "-F", "#{window_active} #{window_bell_flag} #{alternate_on} #{window_id} #{window_name}", ";",
-                                    "display-message", "-p", "=", ";", "capture-pane", "-e", "-p"}, OutputCapture::complete);
+                                    "display-message", "-p", "=", ";", "capture-pane", "-e", "-p"}, OutputCapture::complete, std::chrono::milliseconds(700));
+    if (result.timed_out) return {"", "Its tmux server isn't responding.", true};
     if (result.exit_code != 0) return {"", "It has stopped.", true};
     struct Entry { bool active, rang, full_screen; std::string id, name; };
     std::vector<Entry> windows;
@@ -2464,6 +2482,7 @@ void run_picker(const Paths& paths, const std::string& client) {
                 if (item.kind != PickerItem::Kind::stopped || has_server(item.name)) item = picker_item(paths, item.name);
         },
         [&](const PickerItem& item) {
+            if (item.kind == PickerItem::Kind::stuck) return PickerPreview{"", "Its tmux server isn't responding.\nIt may be suspended, or very busy.", true};
             return item.kind == PickerItem::Kind::stopped ? stopped_preview(paths, item.name) : running_preview(item.name);
         }};
     const auto load = [&] {
@@ -2512,7 +2531,8 @@ void show_menu(const Paths& paths, std::string client) {
     }
     if (height == 0) throw std::runtime_error("No terminal is attached to show the menu in.");
 
-    try_refresh_alerts(paths);  // Catches what no hook reports, such as a ringing project that has exited.
+    // Catches what no hook reports, such as a ringing project that has exited.
+    try_refresh_alerts(paths, std::chrono::milliseconds(300));
     // Popups came with tmux 3.2, and their titles with 3.3.
     const auto commands = query({"tmux", "list-commands"});
     const auto popup = commands.find("display-popup");
@@ -2534,7 +2554,7 @@ void show_menu(const Paths& paths, std::string client) {
         if (name == *current) continue;
         const auto state = server_state(name);
         if (!state.running)
-            entries.push_back({name, fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured", 2});
+            entries.push_back({name, state.stuck ? "not responding" : fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured", 2});
         else if (!state.ringing.empty()) {
             auto text = "● " + describe(state.ringing);
             std::replace(text.begin(), text.end(), '#', ' ');  // Special in menu text.

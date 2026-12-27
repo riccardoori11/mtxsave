@@ -59,7 +59,7 @@ std::optional<int> wait_for(pid_t pid, int options = 0) {
 }
 
 ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
-                  const Environment& overrides) {
+                  const Environment& overrides, std::optional<std::chrono::milliseconds> timeout) {
     if (args.empty()) throw std::runtime_error("Cannot run an empty command.");
     std::vector<char*> argv;
     for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
@@ -98,6 +98,10 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
     sigemptyset(&no_signals);
     if (const int error = posix_spawnattr_setsigmask(&attributes, &no_signals)) throw std::runtime_error(std::strerror(error));
     if (const int error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK)) throw std::runtime_error(std::strerror(error));
+    // tmux passes its input on to the server. One that is stuck would keep this
+    // terminal open, and with it the popup that it belongs to.
+    if (timeout)
+        if (const int error = posix_spawn_file_actions_addopen(&actions.actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) throw std::runtime_error(std::strerror(error));
     if (captured) {
         for (const int target : {STDOUT_FILENO, STDERR_FILENO}) {
             const int error = posix_spawn_file_actions_adddup2(&actions.actions, writer.get(), target);
@@ -118,7 +122,13 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
     try {
         if (captured) {
             char buffer[4096];
+            const auto started = std::chrono::steady_clock::now();
             for (;;) {
+                if (timeout && !exit_code && std::chrono::steady_clock::now() - started > *timeout) {
+                    ::kill(pid, SIGKILL);
+                    result.timed_out = true;
+                    break;
+                }
                 // Something left in the background can keep the pipe open. Once the
                 // process itself has ended, only what it has written already counts.
                 pollfd input{reader.get(), POLLIN, 0};

@@ -124,6 +124,9 @@ Projects that need you come first, then running ones.
 
 In terminals narrower than about 80 columns there is no preview.
 
+A project whose tmux server is suspended or stuck is shown as "not responding". The
+other projects keep working.
+
 To open the menu with another key, add this to `~/.config/mtxsave/tmux.conf`:
 
 ```tmux

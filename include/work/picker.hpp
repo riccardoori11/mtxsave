@@ -6,7 +6,7 @@
 
 namespace work {
 struct PickerItem {
-    enum class Kind { alert, running, stopped };
+    enum class Kind { alert, running, stuck, stopped };
     std::string name;
     std::string state;
     Kind kind{Kind::stopped};

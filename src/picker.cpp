@@ -345,7 +345,7 @@ private:
         const auto& item = items_[matches_[row]];
         const bool current = row == selected_;
         const std::string number = !searching_ && row < 9 ? std::to_string(row + 1) : " ";
-        const std::string color = item.kind == Kind::alert ? "\033[33m" : item.kind == Kind::running ? "\033[32m" : dim;
+        const std::string color = item.kind == Kind::alert ? "\033[33m" : item.kind == Kind::running ? "\033[32m" : item.kind == Kind::stuck ? "\033[31m" : dim;
         return spread((current ? "\033[1;36m▌\033[0m " : "  ") + std::string(dim) + number + reset + "  " +
                           (current ? "\033[1m" : "") + item.name + reset,
                       color + (item.kind == Kind::alert ? "● " : "") + item.state + reset, list_width_ - 1);
