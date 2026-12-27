@@ -113,6 +113,13 @@ bool is_resurrect_checkout(const fs::path& dir) {
     return fs::is_regular_file(dir / "resurrect.tmux") && fs::is_regular_file(dir / "scripts/save.sh") &&
            fs::is_regular_file(dir / "scripts/restore.sh");
 }
+// The copy installed with mtxsave, or in a source tree the vendored one.
+fs::path bundled_plugin() {
+    const auto prefix = fs::read_symlink("/proc/self/exe").parent_path().parent_path();
+    for (const auto& dir : {prefix / "share/mtxsave/tmux-resurrect", prefix / "third_party/tmux-resurrect"})
+        if (is_resurrect_checkout(dir)) return dir;
+    return {};
+}
 // Finds tmux-resurrect: MTXSAVE_RESURRECT_DIR, then the copy installed with
 // mtxsave (or, in a source tree, the vendored one), then the usual plugin folders.
 std::optional<fs::path> plugin_directory() {
@@ -324,7 +331,7 @@ void configure_server(const Paths& paths, const Project& project, const fs::path
     tmux_check(name, {"run-shell", "bash " + shell_quote((plugin / "resurrect.tmux").string())}, "Cannot load tmux-resurrect");
     const auto command = save_command(paths, name, plugin);
     tmux_check(name, {"set-hook", "-g", "client-detached", "run-shell -b " + tmux_quote(command)}, "Cannot configure saving on detach");
-    tmux_check(name, {"bind-key", "C-s", "run-shell", command}, "Cannot configure save shortcut");
+    tmux_check(name, {"bind-key", "C-s", "run-shell", command + " && tmux display-message " + shell_quote("Saved " + name)}, "Cannot configure save shortcut");
     // Leave the key alone if the user's tmux.conf binds it.
     const std::string menu_marker = " menu --client ";
     const auto bound = tmux(name, {"list-keys", "-T", "prefix", menu_key}, OutputCapture::complete);
@@ -914,6 +921,100 @@ std::string without_pane_ids(const std::string& snapshot) {
     }
     return result;
 }
+// Writes the snapshot that tmux-resurrect's save.sh would, which starts more than
+// ten processes for every pane. Returns false, having changed nothing, for setups
+// that need the script itself: hooks, other options, grouped sessions, or a pane
+// whose program can't be read.
+bool save_directly(const Paths& paths, const std::string& name) {
+    // Everything in one command, so all of it describes the same moment.
+    const auto dump = tmux(name, {
+        "display-message", "-p", "options\t#{@resurrect-hook-post-save-all}#{@resurrect-hook-post-save-layout}#{@resurrect-delete-backup-after}"
+            "#{?#{==:#{@resurrect-capture-pane-contents},on},on,}", ";",
+        "list-panes", "-a", "-F", "pane\t#{session_name}\t#{window_index}\t#{window_active}\t:#{window_flags}\t#{pane_index}\t#{pane_title}\t"
+            ":#{pane_current_path}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{session_grouped}", ";",
+        "list-windows", "-a", "-F", "window\t#{session_name}\t#{window_index}\t:#{window_name}\t#{window_active}\t:#{window_flags}\t#{window_layout}\t#{window_id}", ";",
+        "display-message", "-p", "state\t#{client_session}\t#{client_last_session}"}, OutputCapture::complete);
+    if (dump.exit_code != 0) return false;
+    std::vector<std::vector<std::string>> records;
+    std::istringstream input(dump.output);
+    for (std::string line; std::getline(input, line);) records.push_back(split_tabs(line));
+    if (records.empty() || records.front() != std::vector<std::string>{"options", ""}) return false;
+    std::vector<std::string> names;
+    for (const auto& record : records)
+        if (record.front() == "window" && record.size() == 8)
+            names.insert(names.end(), {"show-options", "-w", "-v", "-t", record[7], "automatic-rename", ";", "display-message", "-p", "=", ";"});
+    if (names.empty()) return false;
+    names.pop_back();
+    const auto renames = tmux(name, names, OutputCapture::complete);
+    if (renames.exit_code != 0) return false;  // A window was closed meanwhile.
+    std::istringstream rename_lines(renames.output);
+    std::string text;
+    std::size_t panes = 0;
+    for (std::size_t i = 1; i < records.size(); ++i) {
+        auto record = records[i];
+        if (record[0] == "pane") {
+            if (record.size() != 12 || record[11] != "0") return false;
+            if (record[6].empty()) record[6] = " ";  // The restore script skips empty fields.
+            record[7] = ":" + existing_directory(record[7].substr(1));
+            const auto command = foreground_command(record[10]);
+            if (!command) return false;
+            record[10] = ":" + *command;
+            record.pop_back();
+            ++panes;
+        } else if (record[0] == "window") {
+            if (record.size() != 8) return false;
+            std::string value;
+            for (std::string line; std::getline(rename_lines, line) && line != "=";) value = line;
+            record[7] = value.empty() ? ":" : value;
+            // tmux escapes the backslashes in window names, and the script undoes that.
+            std::string window_name;
+            for (std::size_t n = 0; n < record[3].size(); ++n)
+                if (record[3][n] != '\\' || ++n < record[3].size()) window_name += record[3][n];
+            record[3] = window_name;
+        } else if (record[0] != "state" || record.size() != 3) return false;
+        if (record[1].find('\\') != std::string::npos) return false;
+        if (record[0] != "state" && std::any_of(record.begin(), record.end(), [](const auto& field) { return field.empty(); })) return false;
+        for (std::size_t n = 0; n < record.size(); ++n) text += (n ? "\t" : "") + record[n];
+        text += '\n';
+    }
+    if (panes == 0) return false;
+
+    const auto directory = paths.snapshots(name);
+    const auto last = directory / "last";
+    std::error_code ignored;
+    // Nothing changed. A folder that can't be written to is still reported, below.
+    if (fs::is_regular_file(last) && ::access(directory.c_str(), W_OK) == 0 &&
+        without_pane_ids(read_file(last)) == without_pane_ids(text)) return true;
+    const TerminationSignalsHeld signals_held;
+    fs::path file;
+    for (;;) {  // File names have one-second resolution. Never replace another snapshot.
+        const auto now = std::time(nullptr);
+        std::tm local{};
+        char stamp[64]{};
+        ::localtime_r(&now, &local);
+        std::strftime(stamp, sizeof stamp, "tmux_resurrect_%Y%m%dT%H%M%S.txt", &local);
+        file = directory / stamp;
+        if (!fs::exists(fs::symlink_status(file))) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    write_atomic(file, text);
+    try {
+        if (read_file(file) != text || saved_panes(file, false).size() != panes)
+            throw std::runtime_error("Snapshot does not contain all current panes. Saving was not verified.");
+        point_last_at(last, file.filename());
+    } catch (...) { fs::remove(file, ignored); throw; }
+
+    // Like the script, keep a month of snapshots, and always the newest five.
+    std::vector<std::pair<fs::file_time_type, fs::path>> old;
+    for (const auto& entry : fs::directory_iterator(directory, ignored))
+        if (const auto base = entry.path().filename().string(); base.starts_with("tmux_resurrect_") && base.ends_with(".txt"))
+            old.emplace_back(entry.last_write_time(ignored), entry.path());
+    std::sort(old.rbegin(), old.rend());
+    const auto oldest = fs::file_time_type::clock::now() - std::chrono::hours(24 * 31);
+    for (std::size_t i = 5; i < old.size(); ++i)
+        if (old[i].first < oldest) fs::remove(old[i].second, ignored);
+    return true;
+}
 void save_project(const Paths& paths, const std::string& name, bool quiet, bool stopping = false) {
     validate_name(name);
     require_executable("tmux");
@@ -926,6 +1027,17 @@ void save_project(const Paths& paths, const std::string& name, bool quiet, bool 
     if (!server_option(name, starting_option).empty())
         throw std::runtime_error("Opening '" + name + "' was interrupted, so it wasn't saved. Open it again to restore it.");
     prepare_snapshot_directory(paths, name);
+    const auto finish = [&] {
+        // The snapshot is safe by now, so this must not turn the save into a failure.
+        try { save_output(paths, name); }
+        catch (const std::exception& error) {
+            if (stopping) throw std::runtime_error("Not stopped, because its terminal output can't be saved: " + std::string(error.what()) +
+                                                   "\nTo stop it anyway, use: mtxsave kill " + name);
+            if (!quiet) std::cerr << "mtxsave: Terminal output was not saved: " << error.what() << "\n";
+        }
+        if (!quiet) std::cout << "Saved " << name << "\n";
+    };
+    if (plugin == bundled_plugin() && save_directly(paths, name)) { finish(); return; }
     tmux_check(name, {"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()}, "Cannot set snapshot directory");
     const auto last = paths.snapshots(name) / "last";
     const bool previous_link = fs::is_symlink(last);
@@ -1032,14 +1144,7 @@ void save_project(const Paths& paths, const std::string& name, bool quiet, bool 
         } catch (...) { /* Keep reporting the original failure. */ }
         throw;
     }
-    // The snapshot is safe by now, so this must not turn the save into a failure.
-    try { save_output(paths, name); }
-    catch (const std::exception& error) {
-        if (stopping) throw std::runtime_error("Not stopped, because its terminal output can't be saved: " + std::string(error.what()) +
-                                               "\nTo stop it anyway, use: mtxsave kill " + name);
-        if (!quiet) std::cerr << "mtxsave: Terminal output was not saved: " << error.what() << "\n";
-    }
-    if (!quiet) std::cout << "Saved " << name << "\n";
+    finish();
 }
 // Runs an on_start or on_stop command in the project's root. Returns its exit code.
 int run_project_command(const Project& project, const std::string& command) {
