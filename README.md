@@ -44,6 +44,8 @@ Detach with `prefix d` and the project is saved. `mtxsave open myapp`, or just
 
 ## Switching projects
 
+<a href="docs/switching.mp4"><img src="docs/switching.gif" alt="Demo: switching from one project to another with the project menu, creating a third, and going back to the first, where the server is still running" width="800"></a>
+
 Inside a project, press `prefix C-p` for a menu of your other projects, or run
 `mtxsave open NAME`. Your terminal moves to that project, and the one you leave
 is saved and keeps running.
