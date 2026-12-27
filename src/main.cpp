@@ -167,6 +167,7 @@ std::vector<std::string> configured_projects(const Paths& paths, bool warn) {
 // puts the names of ringing projects in the status line of all the others.
 constexpr const char* alerts_option = "@mtxsave_alerts";    // What the status line shows.
 constexpr const char* ringing_option = "@mtxsave_ringing";  // Whether this server has marked windows.
+constexpr const char* configured_option = "@mtxsave_alerts_configured";
 constexpr const char* alert_hook_index = "[1977]";          // Leaves room for hooks in the user's tmux.conf.
 
 struct RingingWindow { std::string id, name; };
@@ -192,6 +193,28 @@ std::vector<RingingWindow> ringing_windows(const std::string& name) {
 std::string describe(const std::vector<RingingWindow>& windows) {
     return windows.front().name + (windows.size() > 1 ? " +" + std::to_string(windows.size() - 1) : "") + " needs you";
 }
+// Best effort, as hooks beside the user's own need tmux 3.0.
+void configure_alerts(const std::string& name) {
+    const auto refresh = "run-shell -b " + tmux_quote(format_escape(own_command()) + " alerts >/dev/null 2>&1 || true");
+    const auto hook = [&](const std::string& event, const std::string& condition) {
+        (void)tmux(name, {"set-hook", "-g", event + alert_hook_index, "if-shell -F " + tmux_quote(condition) + " " + tmux_quote(refresh)});
+    };
+    const std::string ringing = std::string("#{") + ringing_option + "}";
+    // A program can ring many times a second. Only the first one is news.
+    hook("alert-bell", "#{&&:#{window_bell_flag},#{!=:" + ringing + ",1}}");
+    for (const char* event : {"client-session-changed", "session-window-changed", "window-unlinked"}) hook(event, ringing);
+
+    (void)tmux(name, {"set-option", "-g", configured_option, "1"});
+
+    // Leave the status line alone if the user's tmux.conf already places the alerts.
+    const auto status = tmux(name, {"show-options", "-gv", "status-right"}, OutputCapture::complete);
+    const auto length = tmux(name, {"show-options", "-gv", "status-right-length"}, OutputCapture::complete);
+    if (status.exit_code != 0 || length.exit_code != 0 || status.output.find(alerts_option) != std::string::npos) return;
+    auto text = status.output;
+    while (!text.empty() && text.back() == '\n') text.pop_back();
+    (void)tmux(name, {"set-option", "-g", "status-right", std::string("#{") + alerts_option + "}" + text, ";",
+                      "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.output.c_str()) + 40)});
+}
 void refresh_alerts(const Paths& paths) {
     // One at a time, so the last to finish has seen the newest state.
     const FileLock lock(paths.state / "alerts.lock");
@@ -199,6 +222,9 @@ void refresh_alerts(const Paths& paths) {
     for (const auto& name : configured_projects(paths, false)) {
         if (!running(name)) continue;
         active.push_back(name);
+        // A project that has been running since before mtxsave had alerts.
+        if (trim(tmux(name, {"show-options", "-gqv", configured_option}, OutputCapture::complete).output).empty())
+            configure_alerts(name);
         if (!ringing_windows(name).empty()) ringing.push_back(name);
     }
     for (const auto& name : active) {
@@ -211,26 +237,6 @@ void refresh_alerts(const Paths& paths) {
 // Alerts are an extra: failing to update them must not fail the command.
 void try_refresh_alerts(const Paths& paths) {
     try { refresh_alerts(paths); } catch (const std::exception&) {}
-}
-// Best effort, as hooks beside the user's own need tmux 3.0.
-void configure_alerts(const std::string& name) {
-    const auto refresh = "run-shell -b " + tmux_quote(format_escape(own_command()) + " alerts >/dev/null 2>&1 || true");
-    const auto hook = [&](const std::string& event, const std::string& condition) {
-        (void)tmux(name, {"set-hook", "-g", event + alert_hook_index, "if-shell -F " + tmux_quote(condition) + " " + tmux_quote(refresh)});
-    };
-    const std::string ringing = std::string("#{") + ringing_option + "}";
-    // A program can ring many times a second. Only the first one is news.
-    hook("alert-bell", "#{&&:#{window_bell_flag},#{!=:" + ringing + ",1}}");
-    for (const char* event : {"client-session-changed", "session-window-changed", "window-unlinked"}) hook(event, ringing);
-
-    // Leave the status line alone if the user's tmux.conf already places the alerts.
-    const auto status = tmux(name, {"show-options", "-gv", "status-right"}, OutputCapture::complete);
-    const auto length = tmux(name, {"show-options", "-gv", "status-right-length"}, OutputCapture::complete);
-    if (status.exit_code != 0 || length.exit_code != 0 || status.output.find(alerts_option) != std::string::npos) return;
-    auto text = status.output;
-    while (!text.empty() && text.back() == '\n') text.pop_back();
-    (void)tmux(name, {"set-option", "-g", "status-right", std::string("#{") + alerts_option + "}" + text, ";",
-                      "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.output.c_str()) + 40)});
 }
 void prepare_snapshot_directory(const Paths& paths, const std::string& name) {
     const auto snapshot_path = paths.snapshots(name).string();
