@@ -598,14 +598,18 @@ std::set<std::string> saved_panes(const fs::path& last, bool check_directories) 
     if (result.empty()) throw std::runtime_error("Snapshot has no valid panes: " + last.string() + ". Use --fresh to open the project configuration instead.");
     return result;
 }
-std::set<std::string> live_panes(const std::string& name) {
-    auto response = tmux(name, {"list-panes", "-a", "-F", "#{session_name}\t#{window_index}\t#{pane_index}"},
-                         OutputCapture::complete);
+// The panes that `snapshot` should have. Of sessions that share their windows (tmux
+// new-session -t), the plugin saves the panes of one, and lists the others.
+std::set<std::string> live_panes(const std::string& name, const fs::path& snapshot) {
+    std::set<std::string> result, copies;
+    std::istringstream saved(read_file(snapshot));
+    for (std::string line; std::getline(saved, line);)
+        if (const auto fields = split_tabs(line); fields[0] == "grouped_session" && fields.size() >= 2) copies.insert(fields[1]);
+    const auto response = tmux(name, {"list-panes", "-a", "-F", "#{session_name}\t#{window_index}\t#{pane_index}"}, OutputCapture::complete);
     check(response, "Cannot inspect restored panes");
     std::istringstream input(response.output);
-    std::set<std::string> result;
-    std::string line;
-    while (std::getline(input, line)) if (!line.empty()) result.insert(line);
+    for (std::string line; std::getline(input, line);)
+        if (!line.empty() && !copies.contains(line.substr(0, line.find('\t')))) result.insert(line);
     return result;
 }
 // Corrects what the plugin wrote about each pane: it escapes spaces in folders,
@@ -675,6 +679,8 @@ Restoring prepare_restore(const Paths& paths, const std::string& name) {
     for (std::string line; std::getline(input, line);) {
         auto fields = split_tabs(line);
         if (fields[0] == "pane" && fields.size() >= 11 && !safe_to_restore(fields[10].substr(std::min<std::size_t>(1, fields[10].size())))) fields[10] = ":";
+        // The plugin creates these from the second copy.
+        if (fields[0] == "grouped_session" && fields.size() >= 2) fields[1] = format_escape(fields[1]);
         for (std::size_t i = 0; i < fields.size(); ++i) plain << (i ? "\t" : "") << fields[i];
         plain << '\n';
         if (fields.size() >= 2 && (fields[0] == "pane" || fields[0] == "window") && !fields[1].empty() &&
@@ -1077,8 +1083,7 @@ std::string without_pane_ids(const std::string& snapshot) {
 }
 // Writes the snapshot that tmux-resurrect's save.sh would, which starts more than
 // ten processes for every pane. Returns false, having changed nothing, for setups
-// that need the script itself: hooks, other options, grouped sessions, or a pane
-// whose program can't be read.
+// that need the script itself: hooks, other options, or grouped sessions.
 bool save_directly(const Paths& paths, const std::string& name) {
     // Everything in one command, so all of it describes the same moment.
     const auto dump = tmux(name, {
@@ -1110,9 +1115,7 @@ bool save_directly(const Paths& paths, const std::string& name) {
             if (record.size() != 12 || record[11] != "0") return false;
             if (record[6].empty()) record[6] = " ";  // The restore script skips empty fields.
             record[7] = ":" + existing_directory(record[7].substr(1));
-            const auto command = foreground_command(record[10]);
-            if (!command) return false;
-            record[10] = ":" + *command;
+            record[10] = ":" + foreground_command(record[10]);
             record.pop_back();
             ++panes;
         } else if (record[0] == "window") {
@@ -1275,7 +1278,7 @@ void save_project(const Paths& paths, const std::string& name, bool quiet, bool 
         if (!fs::is_regular_file(last))
             throw std::runtime_error("Resurrect did not produce a snapshot. Check the plugin and tmux versions.");
         normalize_snapshot(name, last);
-        const auto expected = live_panes(name);
+        const auto expected = live_panes(name, last);
         if (saved_panes(last, false) != expected)
             throw std::runtime_error("Snapshot does not contain all current panes. Saving was not verified.");
         // Resurrect drops a snapshot identical to the previous one, but compares
@@ -1832,7 +1835,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
                 try {
                     configure_server(paths, project, plugin);
                     restore_snapshot(paths, project, plugin, expected.size());
-                    if (live_panes(name) != expected)
+                    if (live_panes(name, last) != expected)
                         throw std::runtime_error("Restoration did not recreate the saved panes. The snapshot was left untouched.");
                     restore_selection(name, last);
                     if (const auto base = server_option(name, "@mtxsave_pane_base"); !base.empty())
