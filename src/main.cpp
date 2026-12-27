@@ -36,24 +36,27 @@ public:
 private:
     mode_t previous_;
 };
-class ProjectLock {
+class FileLock {
 public:
-    ProjectLock(const Paths& paths, const std::string& name) {
-        const auto dir = paths.project_state(name);
-        fs::create_directories(dir);
-        fd_ = ::open((dir / "lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd_ < 0) throw std::runtime_error("Cannot open project lock: " + std::string(std::strerror(errno)));
+    explicit FileLock(const fs::path& file) {
+        fs::create_directories(file.parent_path());
+        fd_ = ::open(file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ < 0) throw std::runtime_error("Cannot open lock " + file.string() + ": " + std::strerror(errno));
         while (::flock(fd_, LOCK_EX) < 0) {
             if (errno == EINTR) continue;
             ::close(fd_); fd_ = -1;
-            throw std::runtime_error("Cannot lock project.");
+            throw std::runtime_error("Cannot lock " + file.string());
         }
     }
-    ~ProjectLock() { if (fd_ >= 0) ::close(fd_); }
-    ProjectLock(const ProjectLock&) = delete;
-    ProjectLock& operator=(const ProjectLock&) = delete;
+    ~FileLock() { if (fd_ >= 0) ::close(fd_); }
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
 private:
     int fd_{-1};
+};
+class ProjectLock : public FileLock {
+public:
+    ProjectLock(const Paths& paths, const std::string& name) : FileLock(paths.project_state(name) / "lock") {}
 };
 
 std::vector<std::string> tmux_args(const std::string& name, std::vector<std::string> args) {
@@ -143,6 +146,92 @@ std::optional<std::string> enclosing_project() {
     return socket.substr(prefix.size());
 }
 constexpr const char* menu_key = "C-p";
+// Configured project names in sorted order. Files with invalid names are skipped,
+// with a warning unless `warn` is false.
+std::vector<std::string> configured_projects(const Paths& paths, bool warn) {
+    std::vector<std::string> names;
+    const auto dir = paths.config / "projects";
+    if (!fs::is_directory(dir)) return names;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".conf") continue;
+        auto name = entry.path().stem().string();
+        if (is_valid_name(name)) names.push_back(std::move(name));
+        else if (warn) std::cerr << "mtxsave: Skipping " << entry.path().string() << ": invalid project name\n";
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+// Alerts: tmux marks a window that rings the bell while nobody is looking at it,
+// and clears the mark once it is visited. Every project has its own server, so
+// mtxsave passes the marks on: hooks run refresh_alerts when they change, which
+// puts the names of ringing projects in the status line of all the others.
+constexpr const char* alerts_option = "@mtxsave_alerts";    // What the status line shows.
+constexpr const char* ringing_option = "@mtxsave_ringing";  // Whether this server has marked windows.
+constexpr const char* alert_hook_index = "[1977]";          // Leaves room for hooks in the user's tmux.conf.
+
+struct RingingWindow { std::string id, name; };
+// Also updates ringing_option, in the same step so that no change is missed in between.
+std::vector<RingingWindow> ringing_windows(const std::string& name) {
+    const auto result = tmux(name, {
+        "set-option", "-gF", ringing_option, "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}", ";",
+        "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}, OutputCapture::complete);
+    std::vector<RingingWindow> windows;
+    if (result.exit_code != 0) return windows;
+    std::istringstream lines(result.output);
+    for (std::string line; std::getline(lines, line);) {
+        std::istringstream fields(line);
+        std::string rang;
+        RingingWindow window;
+        if (fields >> rang >> window.id && rang == "1") {
+            std::getline(fields >> std::ws, window.name);
+            windows.push_back(std::move(window));
+        }
+    }
+    return windows;
+}
+std::string describe(const std::vector<RingingWindow>& windows) {
+    return windows.front().name + (windows.size() > 1 ? " +" + std::to_string(windows.size() - 1) : "") + " needs you";
+}
+void refresh_alerts(const Paths& paths) {
+    // One at a time, so the last to finish has seen the newest state.
+    const FileLock lock(paths.state / "alerts.lock");
+    std::vector<std::string> active, ringing;
+    for (const auto& name : configured_projects(paths, false)) {
+        if (!running(name)) continue;
+        active.push_back(name);
+        if (!ringing_windows(name).empty()) ringing.push_back(name);
+    }
+    for (const auto& name : active) {
+        std::string alerts;
+        for (const auto& other : ringing)
+            if (other != name) alerts += "#[fg=black,bg=yellow] ● " + other + " #[default] ";
+        (void)tmux(name, {"set-option", "-g", alerts_option, alerts});
+    }
+}
+// Alerts are an extra: failing to update them must not fail the command.
+void try_refresh_alerts(const Paths& paths) {
+    try { refresh_alerts(paths); } catch (const std::exception&) {}
+}
+// Best effort, as hooks beside the user's own need tmux 3.0.
+void configure_alerts(const std::string& name) {
+    const auto refresh = "run-shell -b " + tmux_quote(format_escape(own_command()) + " alerts >/dev/null 2>&1 || true");
+    const auto hook = [&](const std::string& event, const std::string& condition) {
+        (void)tmux(name, {"set-hook", "-g", event + alert_hook_index, "if-shell -F " + tmux_quote(condition) + " " + tmux_quote(refresh)});
+    };
+    const std::string ringing = std::string("#{") + ringing_option + "}";
+    // A program can ring many times a second. Only the first one is news.
+    hook("alert-bell", "#{&&:#{window_bell_flag},#{!=:" + ringing + ",1}}");
+    for (const char* event : {"client-session-changed", "session-window-changed", "window-unlinked"}) hook(event, ringing);
+
+    // Leave the status line alone if the user's tmux.conf already places the alerts.
+    const auto status = tmux(name, {"show-options", "-gv", "status-right"}, OutputCapture::complete);
+    const auto length = tmux(name, {"show-options", "-gv", "status-right-length"}, OutputCapture::complete);
+    if (status.exit_code != 0 || length.exit_code != 0 || status.output.find(alerts_option) != std::string::npos) return;
+    auto text = status.output;
+    while (!text.empty() && text.back() == '\n') text.pop_back();
+    (void)tmux(name, {"set-option", "-g", "status-right", std::string("#{") + alerts_option + "}" + text, ";",
+                      "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.output.c_str()) + 40)});
+}
 void prepare_snapshot_directory(const Paths& paths, const std::string& name) {
     const auto snapshot_path = paths.snapshots(name).string();
     // Upstream resurrect currently uses unquoted file redirections for this path.
@@ -189,6 +278,7 @@ void configure_server(const Paths& paths, const Project& project, const fs::path
         tmux_check(name, {"bind-key", menu_key, "run-shell", "-b",
                           format_escape(own_command()) + menu_marker + "'#{client_name}' 2>&1 || true"},
                    "Cannot configure project menu shortcut");
+    configure_alerts(name);
 }
 Environment plugin_environment(const std::string& name) {
     const auto context = tmux(name, {"display-message", "-p", "#{socket_path},#{pid},0"}, OutputCapture::complete);
@@ -455,6 +545,7 @@ void kill_project(const Paths& paths, const std::string& name) {
     ProjectLock lock(paths, name);
     if (!running(name)) throw std::runtime_error("Project '" + name + "' is not running.");
     tmux_check(name, {"kill-server"}, "Cannot kill project '" + name + "'");
+    try_refresh_alerts(paths);
     std::cout << "Killed " << name << "\n";
 }
 // Deletes a stopped project's configuration and its saved state (snapshots and
@@ -663,6 +754,11 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
         prepare_config(paths, project);
         if (running(name)) {
             configure_server(paths, project, plugin);
+            // Go to the window that rang, unless someone is using the project in another terminal.
+            const auto rang = ringing_windows(name);
+            const auto state = tmux(name, {"display-message", "-p", "#{window_bell_flag} #{session_attached}"}, OutputCapture::complete);
+            if (!no_attach && !rang.empty() && trim(state.output) == "0 0")
+                (void)tmux(name, {"select-window", "-t", rang.front().id});
             std::cout << "Reusing running project " << name << "\n";
         } else {
             const auto last = paths.snapshots(name) / "last";
@@ -700,22 +796,8 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
         }
         write_atomic(paths.state / "last-project", name + "\n");
     } // Release the lock before attaching: the detach hook needs it to save.
+    try_refresh_alerts(paths);
     if (!no_attach) attach(name);
-}
-// Configured project names in sorted order. Files with invalid names are skipped,
-// with a warning unless `warn` is false.
-std::vector<std::string> configured_projects(const Paths& paths, bool warn) {
-    std::vector<std::string> names;
-    const auto dir = paths.config / "projects";
-    if (!fs::is_directory(dir)) return names;
-    for (const auto& entry : fs::directory_iterator(dir)) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".conf") continue;
-        auto name = entry.path().stem().string();
-        if (is_valid_name(name)) names.push_back(std::move(name));
-        else if (warn) std::cerr << "mtxsave: Skipping " << entry.path().string() << ": invalid project name\n";
-    }
-    std::sort(names.begin(), names.end());
-    return names;
 }
 // Saves every running project. A failure in one project does not stop the
 // others; returns 1 if any save failed.
@@ -743,6 +825,8 @@ void list_projects(const Paths& paths) {
         const bool active = has_tmux && running(name);
         const bool snapshot = fs::is_regular_file(paths.snapshots(name) / "last");
         std::cout << name << "\t" << (active ? "running" : snapshot ? "saved" : "configured");
+        if (active)
+            if (const auto rang = ringing_windows(name); !rang.empty()) std::cout << "\t" << describe(rang);
         if (!has_tmux) std::cout << " (tmux unavailable)";
         std::cout << "\n";
     }
@@ -871,19 +955,25 @@ void show_menu(const Paths& paths, std::string client) {
     }
     if (height == 0) throw std::runtime_error("No terminal is attached to show the menu in.");
 
-    struct Entry { std::string name, state; };
+    try_refresh_alerts(paths);  // Catches what no hook reports, such as a ringing project that has exited.
+    struct Entry { std::string name, state; int order; };
     std::vector<Entry> entries;
     std::size_t name_width = 0;
     for (const auto& name : configured_projects(paths, false)) {
         if (name == *current) continue;
-        entries.push_back({name, running(name) ? "running"
-                                 : fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured"});
+        if (!running(name))
+            entries.push_back({name, fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured", 2});
+        else if (const auto rang = ringing_windows(name); !rang.empty()) {
+            auto state = "● " + describe(rang);
+            std::replace(state.begin(), state.end(), '#', ' ');  // Special in menu text.
+            entries.push_back({name, state, 0});
+        } else entries.push_back({name, "running", 1});
         name_width = std::max(name_width, name.size());
     }
     // Creating a project needs a popup, which tmux has had since 3.2.
     const bool can_create = query({"tmux", "list-commands"}).find("display-popup") != std::string::npos;
     if (entries.empty() && !can_create) throw std::runtime_error("There are no other projects. Create one with: mtxsave init NAME --root DIRECTORY");
-    std::stable_partition(entries.begin(), entries.end(), [](const Entry& entry) { return entry.state == "running"; });
+    std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.order < b.order; });
 
     // tmux doesn't scroll menus, and shows nothing at all when one doesn't fit.
     // The status line, the borders, and the separator and item for creating a project take up space.
@@ -895,7 +985,7 @@ void show_menu(const Paths& paths, std::string client) {
     }
     std::vector<std::string> args{"tmux", "display-menu", "-c", client, "-T", " " + *current + " ", "-x", "C", "-y", "C"};
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        const auto& [name, state] = entries[i];
+        const auto& [name, state, order] = entries[i];
         // Name the terminal, as several can be attached to this project.
         const auto command = "detach-client -t " + tmux_quote(client) + " -E " + tmux_quote(switch_command(*current, name, false));
         args.insert(args.end(), {name + std::string(name_width - name.size() + 2, ' ') + state,
@@ -1040,6 +1130,10 @@ int main_impl(int argc, char** argv) {
     if (command == "rename") {
         if (argc != 4) throw std::runtime_error("Usage: mtxsave rename OLD NEW");
         rename_project(paths, argv[2], argv[3]);
+        return 0;
+    }
+    if (command == "alerts") {  // Internal: run by tmux hooks.
+        refresh_alerts(paths);
         return 0;
     }
     if (command == "menu") {

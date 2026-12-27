@@ -62,6 +62,26 @@ bind g run-shell -b 'mtxsave menu 2>&1'
 mtxsave leaves `prefix C-p` alone if you bind it yourself. The menu needs tmux
 3.0 or newer, and creating a project from it needs 3.2.
 
+## Alerts
+
+When a program rings the terminal bell in a project you aren't looking at, your
+status line shows `● NAME`, and the project moves to the top of the
+`prefix C-p` menu. Opening it takes you to the window that rang, and the alert
+goes away once you've visited that window.
+
+To be told when a long command ends, ring the bell after it:
+
+```sh
+make test; printf '\a'
+```
+
+For Claude Code, set `"preferredNotifChannel": "terminal_bell"` in
+`~/.claude/settings.json`, and it rings when it finishes or needs an answer.
+
+Alerts need tmux 3.0. They go at the start of `status-right`; to place them
+yourself, put `#{@mtxsave_alerts}` there in `~/.config/mtxsave/tmux.conf`. To turn
+them off, add `set -g bell-action none` to that file.
+
 ## Commands
 
 | Command | Description |
