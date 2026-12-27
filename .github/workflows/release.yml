@@ -43,8 +43,9 @@ jobs:
           ref: ${{ env.TAG }}
 
       - name: Build
-        # Link the C++ runtime in, so the only dependency is the C library.
-        run: make -j"$(nproc)" LDFLAGS="-static-libstdc++ -static-libgcc"
+        # Link the C++ runtime in, so the only dependency is the C library, but
+        # leave out the parts of it that are never used.
+        run: make -j"$(nproc)" LDFLAGS="-static-libstdc++ -static-libgcc -Wl,--gc-sections"
 
       - name: Check that the version matches the tag
         run: |
