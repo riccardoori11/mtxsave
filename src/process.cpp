@@ -1,11 +1,13 @@
 #include "work/process.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
 #include <map>
+#include <memory>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -58,8 +60,17 @@ std::optional<int> wait_for(pid_t pid, int options = 0) {
 }
 }
 
-ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
-                  const Environment& overrides, std::optional<std::chrono::milliseconds> timeout) {
+namespace {
+struct Child {
+    explicit Child(int output) : reader(output) {}
+    pid_t pid{-1};
+    Descriptor reader;  // Its output, unless that is inherited.
+    ProcessResult result;
+    std::optional<int> exit_code;
+    std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
+};
+std::unique_ptr<Child> start(const std::vector<std::string>& args, OutputCapture capture, const Environment& overrides,
+                             std::optional<std::chrono::milliseconds> timeout) {
     if (args.empty()) throw std::runtime_error("Cannot run an empty command.");
     std::vector<char*> argv;
     for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
@@ -84,7 +95,8 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
     const bool captured = capture != OutputCapture::inherit;
     if (captured && ::pipe2(fds, O_CLOEXEC) < 0)
         throw std::runtime_error("pipe: " + std::string(std::strerror(errno)));
-    Descriptor reader(fds[0]), writer(fds[1]);
+    auto child = std::make_unique<Child>(fds[0]);
+    Descriptor writer(fds[1]);
     SpawnActions actions;
     // Children start with no blocked signals, even while this process holds
     // some back (see TerminationSignalsHeld in main.cpp).
@@ -112,54 +124,100 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
             if (error) throw std::runtime_error(std::strerror(error));
         }
     }
-    pid_t pid{};
-    const int error = posix_spawnp(&pid, argv[0], &actions.actions, &attributes, argv.data(), envp.data());
+    const int error = posix_spawnp(&child->pid, argv[0], &actions.actions, &attributes, argv.data(), envp.data());
     if (error) throw std::runtime_error("Cannot run " + args[0] + ": " + std::strerror(error));
     writer.close();
-
-    ProcessResult result;
-    std::optional<int> exit_code;
-    try {
-        if (captured) {
-            char buffer[4096];
-            const auto started = std::chrono::steady_clock::now();
-            for (;;) {
-                if (timeout && !exit_code && std::chrono::steady_clock::now() - started > *timeout) {
-                    ::kill(pid, SIGKILL);
-                    result.timed_out = true;
-                    break;
-                }
+    return child;
+}
+// Waits until one of these has ended or taken too long, and returns its position.
+std::size_t next_finished(const std::vector<Child*>& children, OutputCapture capture, std::optional<std::chrono::milliseconds> timeout) {
+    char buffer[4096];
+    for (;;) {
+        const bool ended = std::any_of(children.begin(), children.end(), [](const Child* child) { return child->exit_code.has_value(); });
+        std::vector<pollfd> inputs;
+        for (const Child* child : children) inputs.push_back({child->reader.get(), POLLIN, 0});
+        if (::poll(inputs.data(), static_cast<nfds_t>(inputs.size()), ended ? 0 : 100) < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("poll: " + std::string(std::strerror(errno)));
+        }
+        for (std::size_t i = 0; i < children.size(); ++i) {
+            auto& child = *children[i];
+            if (inputs[i].revents == 0) {
                 // Something left in the background can keep the pipe open. Once the
                 // process itself has ended, only what it has written already counts.
-                pollfd input{reader.get(), POLLIN, 0};
-                const int ready = ::poll(&input, 1, exit_code ? 0 : 100);
-                if (ready == 0) {
-                    if (exit_code) break;
-                    exit_code = wait_for(pid, WNOHANG);
-                    continue;
-                }
-                if (ready < 0 && errno == EINTR) continue;
-                const ssize_t count = ::read(reader.get(), buffer, sizeof buffer);
-                if (count == 0) break;
+                if (child.exit_code) return i;
+                child.exit_code = wait_for(child.pid, WNOHANG);
+            } else {
+                const ssize_t count = ::read(child.reader.get(), buffer, sizeof buffer);
+                if (count == 0) return i;
                 if (count < 0) {
                     if (errno == EINTR) continue;
                     throw std::runtime_error("read: " + std::string(std::strerror(errno)));
                 }
-                result.output.append(buffer, static_cast<std::size_t>(count));
+                auto& output = child.result.output;
+                output.append(buffer, static_cast<std::size_t>(count));
                 // Keep diagnostics bounded, but always drain the child pipe.
                 constexpr std::size_t limit{65536};
-                if (capture == OutputCapture::diagnostic && result.output.size() > limit)
-                    result.output.erase(0, result.output.size() - limit);
+                if (capture == OutputCapture::diagnostic && output.size() > limit) output.erase(0, output.size() - limit);
+            }
+            if (timeout && !child.exit_code && std::chrono::steady_clock::now() - child.started > *timeout) {
+                ::kill(child.pid, SIGKILL);
+                child.result.timed_out = true;
+                return i;
             }
         }
+    }
+}
+ProcessResult result_of(Child& child) {
+    child.reader.close();
+    child.result.exit_code = child.exit_code ? *child.exit_code : wait_for(child.pid).value_or(1);
+    return std::move(child.result);
+}
+// Ends without the results, but leaves no process behind that nobody waits for.
+void give_up(Child& child) {
+    child.reader.close();
+    try { if (!child.exit_code) (void)wait_for(child.pid); } catch (const std::exception&) {}
+}
+}
+
+ProcessResult run(const std::vector<std::string>& args, OutputCapture capture, const Environment& environment,
+                  std::optional<std::chrono::milliseconds> timeout) {
+    const auto child = start(args, capture, environment, timeout);
+    if (capture != OutputCapture::inherit) {
+        try { (void)next_finished({child.get()}, capture, timeout); }
+        catch (...) { give_up(*child); throw; }
+    }
+    return result_of(*child);
+}
+
+std::vector<ProcessResult> run_all(const std::vector<std::vector<std::string>>& commands, const Environment& environment,
+                                   std::optional<std::chrono::milliseconds> timeout) {
+    constexpr std::size_t limit{16};
+    constexpr auto capture = OutputCapture::complete;
+    std::vector<ProcessResult> results(commands.size());
+    std::vector<std::pair<std::size_t, std::unique_ptr<Child>>> active;  // With the position of the command.
+    const auto finish_one = [&] {
+        std::vector<Child*> children;
+        for (const auto& item : active) children.push_back(item.second.get());
+        const auto done = active.begin() + static_cast<std::ptrdiff_t>(next_finished(children, capture, timeout));
+        results[done->first] = result_of(*done->second);
+        active.erase(done);
+    };
+    try {
+        for (std::size_t next = 0; next < commands.size();) {
+            if (active.size() == limit) finish_one();
+            try { active.emplace_back(next, start(commands[next], capture, environment, timeout)); ++next; }
+            catch (const std::exception&) {  // Perhaps too many files or processes.
+                if (active.empty()) throw;
+                finish_one();
+            }
+        }
+        while (!active.empty()) finish_one();
     } catch (...) {
-        reader.close();
-        if (!exit_code) (void)wait_for(pid);
+        for (const auto& item : active) give_up(*item.second);
         throw;
     }
-    reader.close();
-    result.exit_code = exit_code ? *exit_code : wait_for(pid).value_or(1);
-    return result;
+    return results;
 }
 
 std::optional<std::string> executable(const std::string& name) {

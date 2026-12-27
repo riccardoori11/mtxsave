@@ -23,9 +23,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -54,6 +56,7 @@ bool inside_command_of(const std::string& name) {
     const auto pid = std::atoi(value + name.size() + 1);
     return pid > 1 && ::kill(pid, 0) == 0;  // Something it left in the background may outlive it.
 }
+int notice_fd = STDERR_FILENO;  // Where to say what is being waited for, even if errors are collected.
 class FileLock {
 public:
     explicit FileLock(const fs::path& file, const std::string& own_command_of = "") {
@@ -69,8 +72,10 @@ public:
                     throw std::runtime_error("An on_start or on_stop command of " + own_command_of + " can't open, save, stop or change " + own_command_of + " itself.");
                 }
                 // Hooks run this without a terminal, and must stay silent.
-                if (waited == 99 && !own_command_of.empty() && ::isatty(STDERR_FILENO))
-                    std::cerr << "Waiting for another mtxsave command on " << own_command_of << " to finish..." << std::endl;
+                if (waited == 99 && !own_command_of.empty() && ::isatty(notice_fd)) {
+                    const auto notice = "Waiting for another mtxsave command on " + own_command_of + " to finish...\n";
+                    (void)!::write(notice_fd, notice.data(), notice.size());
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(++waited < 20 ? 2 : 10));
                 continue;
             }
@@ -101,10 +106,13 @@ ProcessResult tmux(const std::string& name, std::vector<std::string> args,
 }
 // A tmux server that is suspended or stuck accepts commands but never answers.
 constexpr std::chrono::milliseconds answer_time{2000};
-void require_answer(const std::string& name) {
-    if (tmux(name, {"has-session"}, OutputCapture::diagnostic, 2 * answer_time).timed_out)
+// Returns whether it runs.
+bool require_answer(const std::string& name) {
+    const auto result = tmux(name, {"has-session"}, OutputCapture::diagnostic, 2 * answer_time);
+    if (result.timed_out)
         throw std::runtime_error("The tmux server of '" + name + "' isn't responding. It may be suspended, or very busy.\n"
                                  "To see it: pgrep -af 'tmux -L mtxsave-" + name + " '");
+    return result.exit_code == 0;
 }
 void require_executable(const std::string& name) {
     if (!executable(name)) throw std::runtime_error("Missing dependency: " + name + ". Install it and make sure it is on PATH.");
@@ -266,35 +274,44 @@ struct ServerState {
 };
 // Asks everything in one command. Also updates ringing_option, in the same step so
 // that no change is missed in between, but only if it is out of date: setting an
-// option makes tmux redraw every client.
-ServerState server_state(const std::string& name, std::chrono::milliseconds timeout = answer_time) {
-    ServerState state;
-    if (!may_be_running(name)) return state;
+// option makes tmux redraw every client. Asks all projects at the same time.
+std::vector<ServerState> server_states(const std::vector<std::string>& names, std::chrono::milliseconds timeout = answer_time) {
+    std::vector<ServerState> states(names.size());
+    std::vector<std::size_t> asked;
+    std::vector<std::vector<std::string>> commands;
     const std::string rings = rings_format;
-    const auto result = tmux(name, {
-        "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
-            std::string("set-option -gF ") + ringing_option + " " + tmux_quote(rings), ";",
-        "display-message", "-p", std::string("#{") + configured_option + "} #{" + alerts_option + "}", ";",
-        "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}, OutputCapture::complete, timeout);
-    state.stuck = result.timed_out;
-    if (result.timed_out || result.exit_code != 0) return state;
-    state.running = true;
-    std::istringstream lines(result.output);
-    std::string line;
-    std::getline(lines, line);
-    const auto space = line.find(' ');
-    state.alerts_configured = space != 0;
-    if (space != std::string::npos) state.alerts = line.substr(space + 1);
-    while (std::getline(lines, line)) {
-        std::istringstream fields(line);
-        std::string rang;
-        RingingWindow window;
-        if (fields >> rang >> window.id && rang == "1") {
-            std::getline(fields >> std::ws, window.name);
-            state.ringing.push_back(std::move(window));
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        if (!may_be_running(names[i])) continue;
+        asked.push_back(i);
+        commands.push_back(tmux_args(names[i], {
+            "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
+                std::string("set-option -gF ") + ringing_option + " " + tmux_quote(rings), ";",
+            "display-message", "-p", std::string("#{") + configured_option + "} #{" + alerts_option + "}", ";",
+            "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}));
+    }
+    const auto results = run_all(commands, clean_tmux, timeout);
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        auto& state = states[asked[i]];
+        state.stuck = results[i].timed_out;
+        if (state.stuck || results[i].exit_code != 0) continue;
+        state.running = true;
+        std::istringstream lines(results[i].output);
+        std::string line;
+        std::getline(lines, line);
+        const auto space = line.find(' ');
+        state.alerts_configured = space != 0;
+        if (space != std::string::npos) state.alerts = line.substr(space + 1);
+        while (std::getline(lines, line)) {
+            std::istringstream fields(line);
+            std::string rang;
+            RingingWindow window;
+            if (fields >> rang >> window.id && rang == "1") {
+                std::getline(fields >> std::ws, window.name);
+                state.ringing.push_back(std::move(window));
+            }
         }
     }
-    return state;
+    return states;
 }
 std::string describe(const std::vector<RingingWindow>& windows) {
     return windows.front().name + (windows.size() > 1 ? " +" + std::to_string(windows.size() - 1) : "") + " needs you";
@@ -351,20 +368,25 @@ void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answ
     const FileLock lock(paths.state / "alerts.lock");
     std::vector<std::pair<std::string, std::string>> active;  // Name and the alerts it shows.
     std::vector<std::string> ringing;
-    for (const auto& name : configured_projects(paths, false)) {
-        const auto state = server_state(name, timeout);
+    const auto names = configured_projects(paths, false);
+    const auto states = server_states(names, timeout);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto& name = names[i];
+        const auto& state = states[i];
         if (!state.running) continue;
         active.emplace_back(name, state.alerts);
         // A project that has been running since before mtxsave had alerts.
         if (!state.alerts_configured) configure_alerts(name, server_option(name, "status-right"), server_option(name, "status-right-length"));
         if (!state.ringing.empty()) ringing.push_back(name);
     }
+    std::vector<std::vector<std::string>> changes;
     for (const auto& [name, shown] : active) {
         std::string alerts;
         for (const auto& other : ringing)
             if (other != name) alerts += "#[fg=black,bg=yellow] ● " + other + " #[default] ";
-        if (alerts != shown) (void)tmux(name, {"set-option", "-g", alerts_option, alerts});
+        if (alerts != shown) changes.push_back(tmux_args(name, {"set-option", "-g", alerts_option, alerts}));
     }
+    (void)run_all(changes, clean_tmux, timeout);
 }
 // Alerts are an extra: failing to update them must not fail the command.
 void try_refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answer_time) {
@@ -1488,7 +1510,7 @@ int run_project_command(const Project& project, const std::string& command) {
                {{"TMUX", std::nullopt}, {"TMUX_PANE", std::nullopt}, {"MTXSAVE_PROJECT", project.name},
                 {command_variable, project.name + ":" + std::to_string(::getpid())}}).exit_code;
 }
-void kill_project(const Paths& paths, const std::string& name, const std::string& done = "Killed") {
+void kill_project(const Paths& paths, const std::string& name, const std::string& done = "Killed", bool update_alerts = true) {
     validate_name(name);
     require_executable("tmux");
     // Check before locking, which creates the state folder, so a typo leaves nothing behind.
@@ -1511,27 +1533,158 @@ void kill_project(const Paths& paths, const std::string& name, const std::string
         if (const int null = ::open("/dev/null", O_RDWR | O_CLOEXEC); null >= 0)
             for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
                 if (struct stat file{}; ::fstat(fd, &file) < 0 || !S_ISREG(file.st_mode)) ::dup2(null, fd);
-    try_refresh_alerts(paths);
+    if (update_alerts) try_refresh_alerts(paths);
     std::cout << done << " " << name << "\n";
     if (project && !project->on_stop.empty())
         if (const int code = run_project_command(*project, project->on_stop))
             throw std::runtime_error(name + " has stopped, but its on_stop command failed (exit " + std::to_string(code) + ").");
 }
 // Saves a project, and stops it if that worked.
-void stop_project(const Paths& paths, const std::string& name) {
+void stop_project(const Paths& paths, const std::string& name, bool update_alerts = true) {
     save_project(paths, name, true, true);
-    kill_project(paths, name, "Stopped");
+    kill_project(paths, name, "Stopped", update_alerts);
+}
+struct Totals { int done{0}, failed{0}; };
+// Does something with one of several projects, if it is still running.
+void do_one(const Paths& paths, const std::string& name, const std::function<void(const std::string&)>& action, Totals& totals) {
+    try {
+        // Another command may be stopping it. That is over once this gets the lock.
+        { const ProjectLock wait(paths, name); }
+        if (!require_answer(name)) return;
+        action(name);
+        ++totals.done;
+    } catch (const std::exception& error) {
+        std::cerr << "mtxsave: " << name << ": " << error.what() << "\n";
+        ++totals.failed;
+    }
+}
+// Does something with several projects at the same time, each in a process of its
+// own. What those print is shown in the order of `names`, never mixed. Ctrl-C and
+// others that end this end them too. Then this returns the signal, once they have.
+int do_all(const Paths& paths, const std::vector<std::string>& names, const std::function<void(const std::string&)>& action, Totals& totals) {
+    const auto limit = static_cast<std::size_t>(std::clamp(::sysconf(_SC_NPROCESSORS_ONLN), 1L, 8L));
+    if (names.size() < 2 || limit < 2) {
+        for (const auto& name : names) do_one(paths, name, action, totals);
+        return 0;
+    }
+    struct Job { pid_t pid{0}; int out{-1}, err{-1}; std::optional<int> status; };
+    std::vector<Job> jobs(names.size());
+    std::size_t started = 0, active = 0, shown = 0;
+    int ended_by = 0;  // A signal.
+    std::cout.flush();
+    // These are collected below instead of interrupting something. Not those that are ignored.
+    sigset_t signals, previous;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGCHLD);
+    for (const int signal : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) {
+        struct sigaction current{};
+        if (::sigaction(signal, nullptr, &current) == 0 && current.sa_handler == SIG_DFL) sigaddset(&signals, signal);
+    }
+    ::sigprocmask(SIG_BLOCK, &signals, &previous);
+    const auto start = [&](std::size_t i) {
+        auto& job = jobs[i];
+        job.out = ::memfd_create("mtxsave", MFD_CLOEXEC);
+        job.err = ::memfd_create("mtxsave", MFD_CLOEXEC);
+        const auto pid = job.out < 0 || job.err < 0 ? -1 : ::fork();
+        if (pid > 0) { job.pid = pid; return true; }
+        if (pid < 0) {
+            for (int* fd : {&job.out, &job.err}) if (*fd >= 0) { ::close(*fd); *fd = -1; }
+            return false;
+        }
+        std::signal(SIGPIPE, [](int) {});  // Finishes even if nobody reads what it prints.
+        ::sigprocmask(SIG_SETMASK, &previous, nullptr);
+        if (const int terminal = ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3); terminal >= 0) notice_fd = terminal;
+        ::dup2(job.out, STDOUT_FILENO);
+        ::dup2(job.err, STDERR_FILENO);
+        for (const auto& other : jobs)
+            for (const int fd : {other.out, other.err}) if (fd >= 0) ::close(fd);
+        Totals own;
+        do_one(paths, names[i], action, own);
+        std::cout.flush();
+        ::_exit(own.failed ? 1 : own.done ? 0 : 2);
+    };
+    const auto show = [](int fd, std::ostream& stream) {
+        char buffer[4096];
+        for (off_t at = 0;;) {
+            const auto count = ::pread(fd, buffer, sizeof buffer, at);
+            if (count <= 0) break;
+            stream.write(buffer, count);
+            at += count;
+        }
+        stream.flush();
+        ::close(fd);
+    };
+    while (shown < started || (started < names.size() && !ended_by)) {
+        while (started < names.size() && active < limit && !ended_by && start(started)) { ++started; ++active; }
+        if (active == 0 && started < names.size() && !ended_by) {  // Too many files or processes.
+            ::sigprocmask(SIG_SETMASK, &previous, nullptr);
+            do_one(paths, names[started], action, totals);
+            std::cout.flush();
+            ::sigprocmask(SIG_BLOCK, &signals, nullptr);
+            jobs[started++].status = -1;
+        }
+        if (active > 0) {
+            const int signal = ::sigwaitinfo(&signals, nullptr);
+            if (signal > 0 && signal != SIGCHLD) {
+                ended_by = signal;
+                for (const auto& job : jobs) if (job.pid > 0 && !job.status) ::kill(job.pid, signal);
+            }
+            for (auto& job : jobs) {
+                int status{};
+                if (job.pid > 0 && !job.status && ::waitpid(job.pid, &status, WNOHANG) == job.pid) { job.status = status; --active; }
+            }
+        }
+        for (; shown < started && jobs[shown].status; ++shown) {
+            auto& job = jobs[shown];
+            if (job.pid == 0) continue;
+            show(job.err, std::cerr);
+            show(job.out, std::cout);
+            job.err = job.out = -1;
+            if (WIFEXITED(*job.status)) {
+                if (WEXITSTATUS(*job.status) == 0) ++totals.done;
+                else if (WEXITSTATUS(*job.status) == 1) ++totals.failed;
+            } else if (!ended_by) {
+                std::cerr << "mtxsave: " << names[shown] << ": Ended by signal " << WTERMSIG(*job.status) << "\n";
+                ++totals.failed;
+            }
+        }
+    }
+    ::sigprocmask(SIG_SETMASK, &previous, nullptr);
+    return ended_by;
 }
 int stop_all_projects(const Paths& paths) {
     require_executable("tmux");
-    int stopped = 0, failed = 0;
+    Totals totals;
+    // Those with an on_stop command, which may use the terminal, and the one this
+    // runs in, which takes the terminal with it, come one at a time after the others.
+    std::vector<std::string> together, in_turn;
+    const auto current = enclosing_project();
     for (const auto& name : configured_projects(paths, true)) {
-        if (!may_be_running(name) || !running(name)) continue;
-        try { stop_project(paths, name); ++stopped; }
-        catch (const std::exception& error) { std::cerr << "mtxsave: " << name << ": " << error.what() << "\n"; ++failed; }
+        if (!may_be_running(name)) continue;
+        bool alone = name == current;
+        try { alone = alone || !read_project(paths, name).on_stop.empty(); } catch (const std::exception&) {}  // Reported when it is stopped.
+        (alone ? in_turn : together).push_back(name);
     }
-    if (stopped == 0 && failed == 0) std::cout << "No running projects.\n";
-    return failed == 0 ? 0 : 1;
+    if (current && std::erase(in_turn, *current)) in_turn.push_back(*current);
+    // As when stopping one project, closing the terminal doesn't leave the rest running.
+    if (!together.empty()) {
+        std::signal(SIGHUP, SIG_IGN);
+        for (const int signal : {SIGTERM, SIGPIPE}) std::signal(signal, [](int) {});
+        const int ended_by = do_all(paths, together, [&](const std::string& name) { stop_project(paths, name, false); }, totals);
+        if (ended_by) {  // End at once, even if a server doesn't answer.
+            if (totals.done && ::fork() == 0) {
+                if (const int null = ::open("/dev/null", O_RDWR); null >= 0)
+                    for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) ::dup2(null, fd);
+                try_refresh_alerts(paths);
+                ::_exit(0);
+            }
+            ::raise(ended_by);
+        }
+        if (totals.done) try_refresh_alerts(paths);
+    }
+    for (const auto& name : in_turn) do_one(paths, name, [&](const std::string& project) { stop_project(paths, project); }, totals);
+    if (totals.done == 0 && totals.failed == 0) std::cout << "No running projects.\n";
+    return totals.failed == 0 ? 0 : 1;
 }
 // Stopping the project this runs in would end this process half-way. Lets the
 // terminal showing the project do it instead, after detaching. Returns whether it could.
@@ -1885,7 +2038,7 @@ void switch_project(const Paths& paths, const std::string& from, const std::stri
     // Report what can be checked now, while the current project is still on screen.
     (void)read_project(paths, to);
     (void)require_plugin();
-    require_answer(to);
+    (void)require_answer(to);
     std::vector<std::string> args{"tmux", "detach-client", "-E", switch_command(from, to, fresh)};
     if (!client.empty()) args.insert(args.end(), {"-t", client});
     check(run(args), "Cannot switch to " + to);
@@ -1950,7 +2103,7 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
     }
     // Check before locking, which creates the state folder, so a typo leaves nothing behind.
     (void)existing_project_file(paths, name);
-    if (executable("tmux")) require_answer(name);
+    if (executable("tmux")) (void)require_answer(name);
     {
         ProjectLock lock(paths, name);
         const auto project = read_project(paths, name);
@@ -2048,26 +2201,21 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
 // others; returns 1 if any save failed.
 int save_all_projects(const Paths& paths, bool quiet) {
     require_executable("tmux");
-    int saved = 0, failed = 0;
-    for (const auto& name : configured_projects(paths, !quiet)) {
-        if (!may_be_running(name) || !running(name)) continue;
-        try {
-            save_project(paths, name, quiet);
-            ++saved;
-        } catch (const std::exception& error) {
-            std::cerr << "mtxsave: " << name << ": " << error.what() << "\n";
-            ++failed;
-        }
-    }
-    if (!quiet && saved == 0 && failed == 0) std::cout << "No running projects.\n";
-    return failed == 0 ? 0 : 1;
+    Totals totals;
+    auto names = configured_projects(paths, !quiet);
+    std::erase_if(names, [](const std::string& name) { return !may_be_running(name); });
+    if (const int ended_by = do_all(paths, names, [&](const std::string& name) { save_project(paths, name, quiet); }, totals)) ::raise(ended_by);
+    if (!quiet && totals.done == 0 && totals.failed == 0) std::cout << "No running projects.\n";
+    return totals.failed == 0 ? 0 : 1;
 }
 void list_projects(const Paths& paths) {
     if (!fs::is_directory(paths.config / "projects")) { std::cout << "No projects. Create one with mtxsave init NAME --root DIRECTORY\n"; return; }
     const auto names = configured_projects(paths, true);
     const bool has_tmux = executable("tmux").has_value();
-    for (const auto& name : names) {
-        const auto state = has_tmux ? server_state(name) : ServerState{};
+    const auto states = has_tmux ? server_states(names) : std::vector<ServerState>(names.size());
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto& name = names[i];
+        const auto& state = states[i];
         const bool snapshot = fs::is_regular_file(paths.snapshots(name) / "last");
         std::cout << name << "\t" << (state.running ? "running" : state.stuck ? "not responding" : snapshot ? "saved" : "configured");
         if (!state.ringing.empty()) std::cout << "\t" << describe(state.ringing);
@@ -2456,14 +2604,7 @@ bool has_server(const std::string& name) {
     ::close(fd);
     return answers;
 }
-PickerItem picker_item(const Paths& paths, const std::string& name) {
-    // One that is stuck would hold up the menu each time, so ask it less often.
-    static std::map<std::string, std::chrono::steady_clock::time_point> ask_again;
-    const PickerItem stuck{name, "not responding", PickerItem::Kind::stuck};
-    const auto now = std::chrono::steady_clock::now();
-    if (const auto found = ask_again.find(name); found != ask_again.end() && now < found->second) return stuck;
-    const auto state = server_state(name, std::chrono::milliseconds(700));
-    if (state.stuck) { ask_again[name] = now + std::chrono::seconds(10); return stuck; }
+PickerItem picker_item(const Paths& paths, const std::string& name, const ServerState& state) {
     if (state.running) {
         if (!state.ringing.empty()) return {name, describe(state.ringing), PickerItem::Kind::alert};
         return {name, "running", PickerItem::Kind::running};
@@ -2471,6 +2612,26 @@ PickerItem picker_item(const Paths& paths, const std::string& name) {
     const auto last = paths.snapshots(name) / "last";
     if (fs::is_regular_file(last)) return {name, "saved " + time_ago(last), PickerItem::Kind::stopped};
     return {name, "configured", PickerItem::Kind::stopped};
+}
+// One that is stuck would hold up the menu each time, so this asks it less often.
+std::vector<PickerItem> picker_items(const Paths& paths, const std::vector<std::string>& names) {
+    static std::map<std::string, std::chrono::steady_clock::time_point> ask_again;
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<PickerItem> items;
+    std::vector<std::size_t> positions;
+    std::vector<std::string> asked;
+    for (const auto& name : names) {
+        items.push_back({name, "not responding", PickerItem::Kind::stuck});
+        if (const auto found = ask_again.find(name); found != ask_again.end() && now < found->second) continue;
+        positions.push_back(items.size() - 1);
+        asked.push_back(name);
+    }
+    const auto states = server_states(asked, std::chrono::milliseconds(700));
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        if (states[i].stuck) ask_again[asked[i]] = now + std::chrono::seconds(10);
+        else items[positions[i]] = picker_item(paths, asked[i], states[i]);
+    }
+    return items;
 }
 // The window that opening the project would show: one that rang, or the active one.
 PickerPreview running_preview(const std::string& name) {
@@ -2548,8 +2709,15 @@ void run_picker(const Paths& paths, const std::string& client) {
     const PickerSource source{
         [&](std::vector<PickerItem>& items) {
             // Keeps the order, so a project doesn't move just as its key is pressed.
-            for (auto& item : items)
-                if (item.kind != PickerItem::Kind::stopped || has_server(item.name)) item = picker_item(paths, item.name);
+            std::vector<std::size_t> changing;
+            std::vector<std::string> names;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (items[i].kind == PickerItem::Kind::stopped && !has_server(items[i].name)) continue;
+                changing.push_back(i);
+                names.push_back(items[i].name);
+            }
+            const auto changed = picker_items(paths, names);
+            for (std::size_t i = 0; i < names.size(); ++i) items[changing[i]] = changed[i];
         },
         [&](const PickerItem& item) {
             if (item.kind == PickerItem::Kind::stuck) return PickerPreview{"", "Its tmux server isn't responding.\nIt may be suspended, or very busy.", true};
@@ -2557,8 +2725,9 @@ void run_picker(const Paths& paths, const std::string& client) {
         }};
     const auto load = [&] {
         std::vector<PickerItem> items;
-        for (const auto& name : configured_projects(paths, false))
-            if (name != *current) items.push_back(picker_item(paths, name));
+        auto names = configured_projects(paths, false);
+        std::erase(names, *current);
+        items = picker_items(paths, names);
         std::stable_sort(items.begin(), items.end(), [](const PickerItem& a, const PickerItem& b) { return a.kind < b.kind; });
         return items;
     };
@@ -2620,9 +2789,12 @@ void show_menu(const Paths& paths, std::string client) {
     struct Entry { std::string name, state; int order; };
     std::vector<Entry> entries;
     std::size_t name_width = 0;
-    for (const auto& name : configured_projects(paths, false)) {
-        if (name == *current) continue;
-        const auto state = server_state(name);
+    auto others = configured_projects(paths, false);
+    std::erase(others, *current);
+    const auto states = server_states(others);
+    for (std::size_t i = 0; i < others.size(); ++i) {
+        const auto& name = others[i];
+        const auto& state = states[i];
         if (!state.running)
             entries.push_back({name, state.stuck ? "not responding" : fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured", 2});
         else if (!state.ringing.empty()) {
