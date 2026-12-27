@@ -1002,6 +1002,94 @@ ProcessResult run_plugin(const std::string& name, const fs::path& script) {
     }
     return result;
 }
+// Does what tmux-resurrect's restore.sh would, which starts dozens of processes for
+// every pane, with a few tmux commands. The plugin still decides which programs to
+// start again. Returns false, having put everything back, for setups that need
+// the script itself: hooks, sessions that share windows, or if anything fails.
+bool restore_directly(const Paths& paths, const std::string& name, const fs::path& plugin, const std::map<std::string, std::string>& stand_ins,
+                      const std::string& user_hook) {
+    if (!user_hook.empty() || plugin != bundled_plugin()) return false;
+    const auto options = tmux(name, {"display-message", "-p",
+        "#{@resurrect-hook-pre-restore-all}#{@resurrect-hook-post-restore-all}#{@resurrect-never-overwrite}\t#{base-index}\t#{" + std::string(capture_option) + "}"},
+        OutputCapture::complete);
+    const auto settings = split_tabs(options.output.substr(0, options.output.find('\n')));
+    if (options.exit_code != 0 || settings.size() != 3 || !settings[0].empty()) return false;
+    const auto replay = replay_directory(paths, name);
+    if (settings[2] == "on" && !fs::is_directory(output_directory(paths, name))) return false;  // The script unpacks its own archive.
+    const auto shell = settings[2] == "on" ? server_option(name, "default-command") : "";
+
+    // One command can't be longer than 16 KB, so this makes several.
+    std::vector<std::vector<std::string>> commands(1);
+    std::size_t length = 0;
+    const auto add = [&](std::vector<std::string> command) {
+        std::size_t size = 2;
+        for (auto& argument : command) {
+            if (argument.ends_with(';')) argument.insert(argument.size() - 1, "\\");  // Or tmux would end the command there.
+            size += argument.size() + 1;
+        }
+        if (length + size > 12000 && length > 0) { commands.emplace_back(); length = 0; }
+        if (length > 0) commands.back().push_back(";");
+        commands.back().insert(commands.back().end(), command.begin(), command.end());
+        length += size;
+    };
+    std::set<std::string> sessions, windows;
+    std::ostringstream programs;
+    std::istringstream input(read_file(restoring_directory(paths, name) / "plain"));
+    for (std::string line; std::getline(input, line);) {
+        const auto fields = split_tabs(line);
+        if (fields[0] == "grouped_session") return false;
+        if (fields[0] != "pane" && fields[0] != "window") continue;
+        if (fields.size() < (fields[0] == "pane" ? 11U : 8U) || fields[3].empty()) return false;
+        const auto stand_in = stand_ins.find(fields[1]);
+        const auto session = stand_in == stand_ins.end() ? fields[1] : stand_in->second;
+        const auto window = "=" + session + ":" + fields[2];
+        if (fields[0] == "window") {
+            add({"select-layout", "-t", window, fields[6]});
+            add({"rename-window", "-t", window, "--", format_escape(fields[3].substr(1))});
+            if (fields[7] == ":") add({"set-option", "-w", "-u", "-t", window, "automatic-rename"});
+            else add({"set-option", "-w", "-t", window, "automatic-rename", fields[7]});
+            continue;
+        }
+        std::vector<std::string> create;
+        const bool new_session = sessions.insert(session).second, new_window = windows.insert(window).second;
+        if (new_session) create = {"new-session", "-d", "-s", session};
+        else if (new_window) create = {"new-window", "-d", "-t", window};
+        else create = {"split-window", "-t", window};
+        create.insert(create.end(), {"-c", format_escape(fields[7].substr(1))});
+        if (const auto file = replay / ("pane-" + session + ":" + fields[2] + "." + fields[5]); !shell.empty() && fs::is_regular_file(file))
+            create.push_back("cat " + shell_quote(file.string()) + "; exec " + shell);
+        add(create);
+        if (new_session && fields[2] != settings[1]) add({"move-window", "-s", "=" + session + ":" + settings[1], "-t", window});
+        if (!new_session && !new_window) add({"resize-pane", "-t", window, "-U", "999"});  // Leaves room for more.
+        add({"select-pane", "-t", window + "." + fields[5], "-T", format_escape(fields[6])});
+        if (fields[10].size() > 1) programs << session << '\t' << fields[2] << '\t' << fields[5] << '\t' << fields[7].substr(1) << '\t' << fields[10].substr(1) << '\n';
+    }
+    if (sessions.empty()) return false;
+    const auto environment = plugin_environment(name);
+    for (const auto& command : commands) {
+        if (tmux(name, command).exit_code == 0) continue;
+        for (const auto& session : sessions) (void)tmux(name, {"kill-session", "-t", "=" + session});
+        std::error_code ignored;
+        fs::remove(replay / "done", ignored);
+        return false;
+    }
+    tmux_check(name, {"kill-session", "-t", "=0"}, "Cannot finish restoring");  // What the server was started with.
+    if (!programs.str().empty()) {
+        const auto list = restoring_directory(paths, name) / "programs";
+        write_atomic(list, programs.str());
+        check(run({"bash", "-c",
+            "CURRENT_DIR=$1; . \"$1/variables.sh\"; . \"$1/helpers.sh\"; . \"$1/process_restore_helpers.sh\"\n"
+            "is_pane_registered_as_existing() { false; }; pane_exists() { true; }\n"
+            "restore_pane_processes_enabled || exit 0\n"
+            "while IFS=$'\\t' read -r session window pane dir command <&3; do\n"
+            "  restore_pane_process \"$command\" \"$session\" \"$window\" \"$pane\" \"$dir\" &\n"
+            "  (( ++started % 8 )) || wait\n"  // This takes a tenth of a second each.
+            "done 3< \"$2\"; wait", "bash", (plugin / "scripts").string(), list.string()}, OutputCapture::diagnostic, environment), "Starting the saved programs failed");
+    }
+    for (const auto& [session, stand_in] : stand_ins)
+        tmux_check(name, {"rename-session", "-t", "=" + stand_in, "--", format_escape(without_escapes(session))}, "Cannot restore a session's name");
+    return true;
+}
 // Fills a new server from the snapshot.
 void restore_snapshot(const Paths& paths, const Project& project, const fs::path& plugin, std::size_t panes) {
     const auto& name = project.name;
@@ -1032,7 +1120,8 @@ void restore_snapshot(const Paths& paths, const Project& project, const fs::path
             std::cerr << "mtxsave: Restoring without the terminal output: " << error.what() << "\n";
         }
     }
-    check(run_plugin(name, plugin / "scripts/restore.sh"), "Restoration failed");
+    if (!restore_directly(paths, name, plugin, size.stand_ins, user_hook))
+        check(run_plugin(name, plugin / "scripts/restore.sh"), "Restoration failed");
     if (!user_size.empty()) (void)tmux(name, {"set-option", "-g", "default-size", user_size});
     if (user_hook.empty()) (void)tmux(name, {"set-option", "-gu", restore_hook});
     else (void)tmux(name, {"set-option", "-g", restore_hook, user_hook});
