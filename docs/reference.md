@@ -64,8 +64,21 @@ Shared tmux settings, such as key bindings, go in `~/.config/mtxsave/tmux.conf`.
 
 ## Project menu
 
-`prefix C-p` opens it. To use another key, add this to
-`~/.config/mtxsave/tmux.conf`:
+`prefix C-p` lists your other projects, with a live preview of the selected one.
+Projects that need you come first, then running ones.
+
+| Key | |
+| --- | --- |
+| Letters | Search; `dst` finds `docs-site` |
+| `1` to `9` | Open that project (before you start a search) |
+| Up, Down, or `C-p`, `C-n` | Move; Up from the top goes to **Create project** |
+| Enter, or a click | Open |
+| `C-u` | Clear the search |
+| Escape | Close |
+
+In terminals narrower than about 80 columns there is no preview.
+
+To open the menu with another key, add this to `~/.config/mtxsave/tmux.conf`:
 
 ```tmux
 bind g run-shell -b 'mtxsave menu 2>&1'
@@ -130,5 +143,6 @@ projects automatically the first time you run mtxsave.
 ## Requirements
 
 - The release binaries need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35).
-- The project menu and alerts need tmux 3.0, and creating a project from the menu needs 3.2.
+- Use tmux 3.2 or newer. With 3.0 and 3.1 the menu is a plain list, some alerts
+  are missed, and switching projects doesn't save the one you leave.
 - Building from source needs a C++20 compiler. Use `make install PREFIX=/usr/local` for another location. CMake also works.

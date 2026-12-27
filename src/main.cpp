@@ -1,3 +1,4 @@
+#include "work/picker.hpp"
 #include "work/process.hpp"
 #include "work/project.hpp"
 
@@ -875,7 +876,7 @@ std::optional<std::string> ask(const Paths& paths, const std::string& prompt, co
     return answer;
 }
 // Creates a project by asking for its directory and name, then opens it.
-void new_project(const Paths& paths, const std::string& client) {
+void new_project(const Paths& paths, const std::string& client, const std::string& suggested_name = "") {
     require_executable("bash");
     if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
         throw std::runtime_error("This asks questions, so it needs a terminal. Use mtxsave init NAME --root DIRECTORY instead.");
@@ -923,6 +924,7 @@ void new_project(const Paths& paths, const std::string& client) {
     }
     name = name.substr(0, 48);
     while (!name.empty() && name.back() == '-') name.pop_back();
+    if (is_valid_name(suggested_name)) name = suggested_name;
     for (;;) {
         std::cout.flush();
         const auto answer = ask(paths, "Name: ", name);
@@ -936,7 +938,122 @@ void new_project(const Paths& paths, const std::string& client) {
     if (current) switch_project(paths, *current, name, false, client);
     else open_project(paths, name, false, false);
 }
-// Shows a tmux menu of the other projects in the client the menu was asked for.
+std::string time_ago(const fs::path& file) {
+    std::error_code error;
+    const auto saved = fs::last_write_time(file, error);
+    if (error) return "";
+    const auto minutes = std::chrono::duration_cast<std::chrono::minutes>(fs::file_time_type::clock::now() - saved).count();
+    if (minutes < 1) return "just now";
+    if (minutes < 60) return std::to_string(minutes) + "m ago";
+    if (minutes < 24 * 60) return std::to_string(minutes / 60) + "h ago";
+    return std::to_string(minutes / (24 * 60)) + "d ago";
+}
+PickerItem picker_item(const Paths& paths, const std::string& name) {
+    if (running(name)) {
+        if (const auto rang = ringing_windows(name); !rang.empty()) return {name, describe(rang), PickerItem::Kind::alert};
+        return {name, "running", PickerItem::Kind::running};
+    }
+    const auto last = paths.snapshots(name) / "last";
+    if (fs::is_regular_file(last)) return {name, "saved " + time_ago(last), PickerItem::Kind::stopped};
+    return {name, "configured", PickerItem::Kind::stopped};
+}
+// The window that opening the project would show: one that rang, or the active one.
+PickerPreview running_preview(const std::string& name) {
+    const auto result = tmux(name, {"list-windows", "-F", "#{window_active} #{window_bell_flag} #{alternate_on} #{window_id} #{window_name}"},
+                             OutputCapture::complete);
+    if (result.exit_code != 0) return {"", "It has stopped.", true};
+    struct Entry { bool active, rang, full_screen; std::string id, name; };
+    std::vector<Entry> windows;
+    std::istringstream lines(result.output);
+    for (std::string line; std::getline(lines, line);) {
+        std::istringstream fields(line);
+        Entry window{};
+        if (!(fields >> window.active >> window.rang >> window.full_screen >> window.id)) continue;
+        std::getline(fields >> std::ws, window.name);
+        windows.push_back(std::move(window));
+    }
+    const auto rank = [](const Entry& window) { return (window.rang ? 2 : 0) + (window.active ? 1 : 0); };
+    const auto shown = std::max_element(windows.begin(), windows.end(), [&](const Entry& a, const Entry& b) { return rank(a) < rank(b); });
+    if (shown == windows.end()) return {};
+    PickerPreview preview;
+    for (const auto& window : windows)
+        preview.title += (window.id == shown->id ? "\033[1;4m" : "\033[2m") + std::string(window.rang ? "\033[33m" : "") + window.name + "\033[0m  ";
+    preview.text = tmux(name, {"capture-pane", "-e", "-p", "-t", shown->id}, OutputCapture::complete).output;
+    preview.from_top = shown->full_screen;
+    return preview;
+}
+// What opening a stopped project would bring back.
+PickerPreview stopped_preview(const Paths& paths, const std::string& name) {
+    const auto last = paths.snapshots(name) / "last";
+    const bool saved = fs::is_regular_file(last);
+    PickerPreview preview{saved ? "Saved " + time_ago(last) : "Not started yet", "", true};
+    try {
+        const auto project = read_project(paths, name);
+        std::vector<std::pair<std::string, std::string>> windows;  // Name and programs.
+        if (saved) {
+            std::map<std::string, std::string> programs;  // By window number.
+            std::istringstream input(read_file(last));
+            for (std::string line; std::getline(input, line);) {
+                const auto fields = split_tabs(line);
+                if (fields.front() == "pane" && fields.size() >= 11) {
+                    auto& list = programs[fields[2]];
+                    list += (list.empty() ? "" : ", ") + (fields[10].size() > 1 ? fields[10].substr(1) : fields[9]);
+                } else if (fields.front() == "window" && fields.size() >= 4)
+                    windows.emplace_back(fields[3].substr(fields[3].starts_with(":") ? 1 : 0), programs[fields[2]]);
+            }
+        } else {
+            for (const auto& window : project.windows) {
+                std::string programs;
+                for (const auto& pane : window.panes) programs += (programs.empty() ? "" : ", ") + (pane.empty() ? "shell" : pane);
+                windows.emplace_back(window.name, programs);
+            }
+        }
+        auto root = project.root.string();
+        if (const std::string home = std::getenv("HOME"); root == home || root.starts_with(home + "/")) root.replace(0, home.size(), "~");
+        preview.text = root + "\n\n";
+        std::size_t width = 0;
+        for (const auto& window : windows) width = std::max(width, window.first.size());
+        for (const auto& [window, programs] : windows)
+            preview.text += "\033[1m" + window + "\033[0m" + std::string(width - window.size() + 2, ' ') + programs + "\n";
+    } catch (const std::exception& error) {
+        std::string message = error.what();
+        const auto folder = (paths.config / "projects").string() + "/";  // Leaves room for the reason.
+        if (const auto at = message.find(folder); at != std::string::npos) message.erase(at, folder.size());
+        preview.text = "\033[31m" + message;
+    }
+    return preview;
+}
+// The project menu itself, which runs in a popup on `client`.
+void run_picker(const Paths& paths, const std::string& client) {
+    const auto current = enclosing_project();
+    if (!current) throw std::runtime_error("The project menu works inside a project. Open one with: mtxsave open NAME");
+    const PickerSource source{
+        [&](std::vector<PickerItem>& items) {
+            // Keeps the order, so a project doesn't move just as its key is pressed.
+            for (auto& item : items)
+                if (item.kind != PickerItem::Kind::stopped) item = picker_item(paths, item.name);
+        },
+        [&](const PickerItem& item) {
+            return item.kind == PickerItem::Kind::stopped ? stopped_preview(paths, item.name) : running_preview(item.name);
+        }};
+    for (;;) {
+        std::vector<PickerItem> items;
+        for (const auto& name : configured_projects(paths, false))
+            if (name != *current) items.push_back(picker_item(paths, name));
+        std::stable_sort(items.begin(), items.end(), [](const PickerItem& a, const PickerItem& b) { return a.kind < b.kind; });
+        const auto choice = pick_project(std::move(items), source);
+        if (choice.action == PickerChoice::Action::close) return;
+        if (choice.action == PickerChoice::Action::create) { new_project(paths, client, choice.name); return; }
+        try { switch_project(paths, *current, choice.name, false, client); return; }
+        catch (const std::exception& error) {
+            std::cerr << "mtxsave: " << error.what() << "\nPress Enter to go back to the menu." << std::flush;
+            std::string ignored;
+            if (!std::getline(std::cin, ignored)) return;
+        }
+    }
+}
+// Shows the project menu in the client it was asked for: a popup with search and
+// previews, or a plain tmux menu where that isn't possible.
 void show_menu(const Paths& paths, std::string client) {
     const auto current = enclosing_project();
     if (!current) throw std::runtime_error("The project menu works inside a project. Open one with: mtxsave open NAME");
@@ -949,19 +1066,35 @@ void show_menu(const Paths& paths, std::string client) {
     if (client.empty()) client = query({"tmux", "display-message", "-p", "#{client_name}"});
     // Not display-message -c CLIENT: tmux 3.2 rejects its argument.
     int width = 0, height = 0;
-    std::istringstream clients(query({"tmux", "list-clients", "-F", "#{client_width} #{client_height} #{client_name}"}));
+    std::string pane;
+    std::istringstream clients(query({"tmux", "list-clients", "-F", "#{client_width} #{client_height} #{pane_id} #{client_name}"}));
     for (std::string line; std::getline(clients, line);) {
         std::istringstream fields(line);
         int client_width = 0, client_height = 0;
-        std::string client_name;
-        if (fields >> client_width >> client_height && std::getline(fields >> std::ws, client_name) && client_name == client) {
+        std::string client_pane, client_name;
+        if (fields >> client_width >> client_height >> client_pane && std::getline(fields >> std::ws, client_name) && client_name == client) {
             width = client_width;
             height = client_height;
+            pane = client_pane;
         }
     }
     if (height == 0) throw std::runtime_error("No terminal is attached to show the menu in.");
 
     try_refresh_alerts(paths);  // Catches what no hook reports, such as a ringing project that has exited.
+    // Popups came with tmux 3.2, and their titles with 3.3.
+    const auto commands = query({"tmux", "list-commands"});
+    const auto popup = commands.find("display-popup");
+    if (popup != std::string::npos && width >= 40 && height >= 12) {
+        std::vector<std::string> args{"tmux", "display-popup", "-EE", "-c", client, "-t", pane, "-d", "#{pane_current_path}",
+                                      "-w", std::to_string(std::min(width * 9 / 10, 160)), "-h", std::to_string(std::min(height * 85 / 100, 45))};
+        if (commands.substr(popup, commands.find('\n', popup) - popup).find("-T title") != std::string::npos)
+            args.insert(args.end(), {"-T", " " + *current + " "});
+        args.push_back("exec " + own_command() + " menu --popup " + shell_quote(client));
+        // This waits for the popup, and also fails when what ran in it did. Only a message means it wasn't shown.
+        const auto result = run(args);
+        if (result.exit_code != 0 && !trim(result.output).empty()) check(result, "Cannot show the project menu");
+        return;
+    }
     struct Entry { std::string name, state; int order; };
     std::vector<Entry> entries;
     std::size_t name_width = 0;
@@ -977,7 +1110,7 @@ void show_menu(const Paths& paths, std::string client) {
         name_width = std::max(name_width, name.size());
     }
     // Creating a project needs a popup, which tmux has had since 3.2.
-    const bool can_create = query({"tmux", "list-commands"}).find("display-popup") != std::string::npos;
+    const bool can_create = popup != std::string::npos;
     if (entries.empty() && !can_create) throw std::runtime_error("There are no other projects. Create one with: mtxsave init NAME --root DIRECTORY");
     std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.order < b.order; });
 
@@ -1018,7 +1151,7 @@ void help() {
         "  mtxsave open [NAME] [--no-attach] [--fresh]\n"
         "                                        Reconnect, restore, or create, then attach.\n"
         "                                        Inside a project, switch to another one\n"
-        "  mtxsave menu                          Pick a project to switch to (prefix C-p)\n"
+        "  mtxsave menu                          Search, preview and switch projects (prefix C-p)\n"
         "  mtxsave save [NAME] [--quiet]         Save a running project\n"
         "  mtxsave save --all [--quiet]          Save every running project\n"
         "  mtxsave kill [NAME]                   Stop a project server without saving\n"
@@ -1143,6 +1276,8 @@ int main_impl(int argc, char** argv) {
         return 0;
     }
     if (command == "menu") {
+        // Internal: what runs in the popup.
+        if (argc == 4 && std::string(argv[2]) == "--popup") { run_picker(paths, argv[3]); return 0; }
         // --client is for the key binding, which runs outside any pane.
         const bool with_client = argc == 4 && std::string(argv[2]) == "--client";
         if (argc != 2 && !with_client) throw std::runtime_error("Usage: mtxsave menu");
