@@ -170,7 +170,7 @@ Project read_project(const Paths& paths, const std::string& name) {
     return result;
 }
 
-std::string project_template(const fs::path& root) {
+std::string project_template(const fs::path& root, const std::string& windows) {
     return "# Project configuration for mtxsave. Values are literal; do not add quotes.\n"
            "# A blank pane value opens a shell. Edit commands to fit your project.\n"
            "# Each window starts full-screen. Add pane lines to split a window.\n"
@@ -182,8 +182,7 @@ std::string project_template(const fs::path& root) {
            "# resurrect_processes = nvim vim tail\n"
            "# Optional: commands to run in the root when the project starts and stops.\n"
            "# on_start = docker compose up -d\n"
-           "# on_stop = docker compose down\n\n"
-           "[window code]\npane =\n\n"
-           "[window tools]\npane =\n";
+           "# on_stop = docker compose down\n\n" +
+           (windows.empty() ? "[window code]\npane =\n\n[window tools]\npane =\n" : windows);
 }
 }

@@ -35,6 +35,7 @@ _mtxsave() {
         'kill:stop a project server without saving'
         'new:create a project step by step, then open it'
         'init:create a project configuration'
+        'adopt:create a project from this tmux session'
         'rename:rename a stopped project'
         'delete:delete a project configuration'
         'list:list projects and their state'

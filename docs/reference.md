@@ -18,6 +18,7 @@
 | `mtxsave menu` | Pick a project to switch to, from inside one |
 | `mtxsave new` | Create a project step by step, then open it |
 | `mtxsave init NAME [--root DIR]` | Create a project in the current directory, or in `DIR` |
+| `mtxsave adopt [NAME]` | Create a project from the ordinary tmux session you're in |
 | `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
 | `mtxsave open -` | Go back to the previous project |
 | `mtxsave stop [NAME \| --all]` | Save a project, then stop it; if saving fails, it keeps running |
@@ -30,6 +31,16 @@
 `--fresh` builds from the configuration instead of the snapshot, if the project
 isn't running. `--no-attach` starts it in the background. Without `NAME`,
 commands use the project you're in, or else the most recent one.
+
+### Adopting a tmux session
+
+Already have a tmux session set up? Run `mtxsave adopt` inside it. The new project
+gets the same windows, panes, folders, and text on screen. The session itself
+stays as it is, because programs can't move from one tmux server to another:
+close your editors there, detach, and run `mtxsave open NAME`.
+
+Editors are reopened. The commands that were running are also written to the
+project's configuration, for `mtxsave open NAME --fresh`.
 
 ## Project configuration
 

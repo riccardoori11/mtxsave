@@ -33,7 +33,8 @@ bool is_valid_name(const std::string& name);
 void validate_name(const std::string& name);
 fs::path existing_project_file(const Paths& paths, const std::string& name);
 Project read_project(const Paths& paths, const std::string& name);
-std::string project_template(const fs::path& root);
+// A new configuration. `windows` replaces the default [window] sections.
+std::string project_template(const fs::path& root, const std::string& windows = "");
 void write_atomic(const fs::path& path, const std::string& content);
 std::string read_file(const fs::path& path);
 }
