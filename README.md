@@ -7,7 +7,7 @@ https://github.com/user-attachments/assets/857300fc-6e1e-4b83-aa06-57fe9f3d28c9
 
 
 
-- **Saves itself.** Detach, reboot, and `mtxsave open NAME` brings back your windows and panes.
+- **Saves itself.** Detach, reboot, and `mtxsave open NAME` brings back your windows, panes, and what was on screen.
 - **Keeps projects apart.** Each one has its own tmux server.
 - **Switches fast.** `prefix C-p` searches your projects, with a live preview of each.
 - **Tells you when you're needed.** A bell in another project shows up in your status line.

@@ -38,6 +38,8 @@ Each project is a file in `~/.config/mtxsave/projects/NAME.conf`:
 root = ~/code/myapp
 # Restore Vim/Neovim from Session.vim (default: true).
 editor_sessions = true
+# Bring back what was on screen (default: true).
+terminal_output = true
 # Extra programs to restart on restore.
 resurrect_processes = htop
 
@@ -111,6 +113,12 @@ yourself, or turn them off with `set -g bell-action none`.
 Projects are saved when you detach or switch, press `prefix C-s`, or run
 `mtxsave save`. Each save is checked, and a failed one keeps the previous
 snapshot.
+
+Saves include the last 5,000 lines of each pane, so a restored project shows
+what was there, above a line with the date. This text is in
+`~/.local/state/mtxsave`, in files only you can read. If a project prints
+secrets, set `terminal_output = false` in its configuration; the next save
+deletes what was stored.
 
 To also save every five minutes and at logout, enable the bundled systemd units:
 

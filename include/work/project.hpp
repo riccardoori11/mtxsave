@@ -15,6 +15,7 @@ struct Project {
     std::string name;
     fs::path root;
     bool editor_sessions{true};
+    bool terminal_output{true};
     std::string resurrect_processes;
     std::vector<Window> windows;
 };
