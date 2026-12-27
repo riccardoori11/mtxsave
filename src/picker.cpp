@@ -1,4 +1,5 @@
 #include "work/picker.hpp"
+#include "work/style.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -9,7 +10,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
-#include <map>
 #include <optional>
 #include <poll.h>
 #include <sstream>
@@ -56,43 +56,6 @@ private:
     termios saved_{};
 };
 
-// The colors and attributes in effect while reading captured text, which tmux
-// carries over from one line to the next.
-class Style {
-public:
-    void apply(const std::string& parameters) {
-        std::vector<std::string> parts;
-        std::istringstream input(parameters);
-        for (std::string part; std::getline(input, part, ';');) parts.push_back(part);
-        if (parts.empty()) parts.push_back("0");
-        for (std::size_t i = 0; i < parts.size(); ++i) {
-            const int code = std::atoi(parts[i].c_str());
-            auto text = parts[i];
-            if ((code == 38 || code == 48 || code == 58) && text.find(':') == std::string::npos && i + 1 < parts.size()) {
-                const std::size_t extra = parts[i + 1] == "2" ? 4 : 2;  // 2;R;G;B or 5;N
-                for (std::size_t n = 0; n < extra && i + 1 < parts.size(); ++n) text += ";" + parts[++i];
-            }
-            if (code == 0) active_.clear();
-            else if (code == 39 || code == 49 || code == 59) active_.erase(code - 1);
-            else if ((code >= 30 && code <= 38) || (code >= 90 && code <= 97)) active_[38] = text;
-            else if ((code >= 40 && code <= 48) || (code >= 100 && code <= 107)) active_[48] = text;
-            else if (code == 22) { active_.erase(1); active_.erase(2); }
-            else if (code == 24) { active_.erase(4); active_.erase(21); }
-            else if (code == 25) { active_.erase(5); active_.erase(6); }
-            else if (code == 55) active_.erase(53);
-            else if (code >= 23 && code <= 29) active_.erase(code - 20);
-            else active_[code] = text;
-        }
-    }
-    std::string sequence() const {
-        std::string result = "\033[0";
-        for (const auto& [key, text] : active_) result += ";" + text;
-        return result + "m";
-    }
-private:
-    std::map<int, std::string> active_;
-};
-
 // Line drawing characters, which captures hold as letters between ^N and ^O.
 const char* line_drawing(char c) {
     switch (c) {
@@ -100,6 +63,9 @@ const char* line_drawing(char c) {
         case 'n': return "┼"; case 'q': return "─"; case 't': return "├"; case 'u': return "┤";
         case 'v': return "┴"; case 'w': return "┬"; case 'x': return "│"; case 'a': return "▒";
         case '`': return "◆"; case '~': return "·"; case 'f': return "°"; case 'g': return "±";
+        case 'o': return "⎺"; case 'p': return "⎻"; case 'r': return "⎼"; case 's': return "⎽";
+        case 'y': return "≤"; case 'z': return "≥"; case '{': return "π"; case '|': return "≠";
+        case '}': return "£"; case '0': return "█";
         default: return nullptr;
     }
 }
@@ -116,9 +82,12 @@ std::string fit(const std::string& line, int width, Style& style, int* used = nu
             if (i + 1 >= line.size()) break;
             if (line[i + 1] == '[') {
                 auto end = i + 2;
-                while (end < line.size() && (line[end] < 0x40 || line[end] > 0x7e)) ++end;
+                bool numbers = true;
+                for (; end < line.size() && line[end] >= 0x20 && line[end] < 0x40; ++end)
+                    numbers = numbers && (std::isdigit(static_cast<unsigned char>(line[end])) || line[end] == ';' || line[end] == ':');
                 if (end >= line.size()) break;
-                if (line[end] == 'm') {
+                if (line[end] < 0x40 || line[end] > 0x7e) { i = end; continue; }  // Not a sequence after all.
+                if (line[end] == 'm' && numbers) {
                     style.apply(line.substr(i + 2, end - i - 2));
                     if (!full) result += style.sequence();
                 }
@@ -212,7 +181,6 @@ public:
         pending_.erase(0, 1);
         switch (c) {
             case '\r': return {Key::Type::enter};
-            case 0x03: return {Key::Type::escape};               // Ctrl-C
             case 0x7f: case 0x08: return {Key::Type::backspace};
             case '\t': return {Key::Type::down};
             default: break;
@@ -235,8 +203,8 @@ private:
     Key escape() {
         // The rest of a sequence follows at once; the Escape key comes alone.
         if (pending_.size() == 1 && !fill(30)) { pending_.clear(); return {Key::Type::escape}; }
-        if (pending_[1] == '\033') { pending_.erase(0, 1); return {Key::Type::escape}; }
-        if (pending_[1] != '[' && pending_[1] != 'O') { pending_.erase(0, 2); return {}; }
+        // Anything else is a key pressed right after Escape.
+        if (pending_[1] != '[' && pending_[1] != 'O') { pending_.erase(0, 1); return {Key::Type::escape}; }
         std::size_t end = 2;
         for (;; ++end) {
             if (end >= pending_.size() && !fill(30)) { pending_.clear(); return {}; }
@@ -267,7 +235,6 @@ public:
     Picker(std::vector<PickerItem> items, const PickerSource& source) : items_(std::move(items)), source_(source) { search(); }
 
     PickerChoice run() {
-        const PickerTerminal terminal;
         Keys keys;
         auto refreshed = Clock::now();
         for (;;) {
@@ -402,7 +369,7 @@ private:
         if (selected_ < matches_.size()) {
             if (selected_ < first_) first_ = selected_;
             if (selected_ >= first_ + visible) first_ = selected_ - visible + 1;
-        }
+        } else first_ = matches_.size();  // The end of the list is next to creating a project.
         first_ = std::min(first_, matches_.size() > visible ? matches_.size() - visible : 0);
 
         std::vector<std::string> lines(static_cast<std::size_t>(height));
@@ -462,9 +429,11 @@ private:
 };
 }
 
-PickerChoice pick_project(std::vector<PickerItem> items, const PickerSource& source) {
+PickerChoice pick_project(const std::function<std::vector<PickerItem>()>& load, const PickerSource& source) {
     // For the width of characters. ensure_utf8_locale has picked a UTF-8 one, which may not be installed.
     if (!std::setlocale(LC_CTYPE, "")) std::setlocale(LC_CTYPE, "C.UTF-8");
-    return Picker(std::move(items), source).run();
+    const PickerTerminal terminal;  // First, as until then the terminal changes keys like Enter.
+    return Picker(load(), source).run();
 }
+int display_width(const std::string& text) { return columns(text); }
 }

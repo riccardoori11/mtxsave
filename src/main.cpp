@@ -1,6 +1,7 @@
 #include "work/picker.hpp"
 #include "work/process.hpp"
 #include "work/project.hpp"
+#include "work/style.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -20,7 +21,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -40,14 +43,34 @@ public:
 private:
     mode_t previous_;
 };
+// Set for on_start and on_stop commands: which project, and the process holding its lock.
+constexpr const char* command_variable = "MTXSAVE_COMMAND_OF";
+bool inside_command_of(const std::string& name) {
+    const char* value = std::getenv(command_variable);  // NAME:PID
+    if (!value || !std::string(value).starts_with(name + ":")) return false;
+    const auto pid = std::atoi(value + name.size() + 1);
+    return pid > 1 && ::kill(pid, 0) == 0;  // Something it left in the background may outlive it.
+}
 class FileLock {
 public:
-    explicit FileLock(const fs::path& file) {
+    explicit FileLock(const fs::path& file, const std::string& own_command_of = "") {
         fs::create_directories(file.parent_path());
         fd_ = ::open(file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (fd_ < 0) throw std::runtime_error("Cannot open lock " + file.string() + ": " + std::strerror(errno));
-        while (::flock(fd_, LOCK_EX) < 0) {
+        int waited = 0;
+        while (::flock(fd_, waited < 100 ? LOCK_EX | LOCK_NB : LOCK_EX) < 0) {
             if (errno == EINTR) continue;
+            if (errno == EWOULDBLOCK) {
+                if (waited == 0 && !own_command_of.empty() && inside_command_of(own_command_of)) {
+                    ::close(fd_); fd_ = -1;
+                    throw std::runtime_error("An on_start or on_stop command of " + own_command_of + " can't open, save, stop or change " + own_command_of + " itself.");
+                }
+                // Hooks run this without a terminal, and must stay silent.
+                if (waited == 99 && !own_command_of.empty() && ::isatty(STDERR_FILENO))
+                    std::cerr << "Waiting for another mtxsave command on " << own_command_of << " to finish..." << std::endl;
+                std::this_thread::sleep_for(std::chrono::milliseconds(++waited < 20 ? 2 : 10));
+                continue;
+            }
             ::close(fd_); fd_ = -1;
             throw std::runtime_error("Cannot lock " + file.string());
         }
@@ -60,7 +83,7 @@ private:
 };
 class ProjectLock : public FileLock {
 public:
-    ProjectLock(const Paths& paths, const std::string& name) : FileLock(paths.project_state(name) / "lock") {}
+    ProjectLock(const Paths& paths, const std::string& name) : FileLock(paths.project_state(name) / "lock", name) {}
 };
 
 std::vector<std::string> tmux_args(const std::string& name, std::vector<std::string> args) {
@@ -135,7 +158,13 @@ std::string own_command() {
 // Protects text from tmux format expansion, where # is special.
 std::string format_escape(const std::string& text) {
     std::string result;
-    for (const char c : text) result += c == '#' ? "##" : std::string(1, c);
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] != '#') { result += text[i++]; continue; }
+        const auto end = std::min(text.find_first_not_of('#', i), text.size());
+        // tmux leaves #[ alone, however many # there are.
+        result.append(end < text.size() && text[end] == '[' ? end - i : 2 * (end - i), '#');
+        i = end;
+    }
     return result;
 }
 // The project whose tmux server this process runs in, if any.
@@ -251,6 +280,14 @@ void prepare_snapshot_directory(const Paths& paths, const std::string& name) {
         throw std::runtime_error("tmux-resurrect requires a state path without whitespace. Set MTXSAVE_STATE_HOME to a suitable directory.");
     fs::create_directories(snapshot_path);
 }
+// Set while a server is being filled. One that still has it was interrupted
+// half-way, so it must be neither used nor saved.
+constexpr const char* starting_option = "@mtxsave_starting";
+std::string server_option(const std::string& name, const std::string& option) {
+    auto value = tmux(name, {"show-options", "-gqv", option}, OutputCapture::complete).output;
+    while (!value.empty() && value.back() == '\n') value.pop_back();
+    return value;
+}
 void prepare_config(const Paths& paths, const Project& project) {
     prepare_snapshot_directory(paths, project.name);
     const auto dir = paths.project_state(project.name);
@@ -319,6 +356,59 @@ std::vector<std::string> split_tabs(const std::string& line) {
     }
     return fields;
 }
+// Quotes an argument only if a shell would change it, so that commands stay readable.
+std::string quote_if_needed(const std::string& argument) {
+    const bool plain = !argument.empty() && std::all_of(argument.begin(), argument.end(), [](unsigned char c) {
+        return c >= 128 || std::isalnum(c) || std::string("/._-+,:@%").find(static_cast<char>(c)) != std::string::npos;
+    });
+    return plain ? argument : shell_quote(argument);
+}
+// The command in the foreground of the terminal of a pane's first process, or an
+// empty one for a waiting shell. Nothing if the system can't tell.
+std::optional<std::string> foreground_command(const std::string& pane_pid) {
+    const fs::path proc = "/proc";
+    std::vector<std::string> arguments;
+    pid_t leader = 0;
+    try {
+        const auto status = read_file(proc / pane_pid / "stat");
+        std::istringstream fields(status.substr(status.rfind(')') + 1));
+        std::string state;
+        long parent = 0, group = 0, session = 0, terminal = 0;
+        if (!(fields >> state >> parent >> group >> session >> terminal >> leader) || leader <= 0) return std::nullopt;
+        std::istringstream line(read_file(proc / std::to_string(leader) / "cmdline"));
+        for (std::string argument; std::getline(line, argument, '\0');) arguments.push_back(argument);
+    } catch (const std::exception&) { return std::nullopt; }
+    if (arguments.empty()) return std::nullopt;
+    if (leader == ::getpid()) return "";  // This very command.
+    const std::set<std::string> shells{"bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh"};
+    auto program = fs::path(arguments.front()).filename().string();
+    if (program.starts_with("-")) program.erase(0, 1);
+    if (shells.contains(program)) {
+        bool waiting = true;
+        for (std::size_t i = 1; waiting && i < arguments.size(); ++i) {
+            if (arguments[i] == "--rcfile" || arguments[i] == "--init-file") ++i;
+            else waiting = arguments[i].starts_with("-") && (arguments[i].starts_with("--") ? arguments[i] != "--command" : arguments[i].find('c') == std::string::npos);
+        }
+        if (waiting) return "";
+    }
+    std::string command;
+    for (const auto& argument : arguments) {
+        if (std::any_of(argument.begin(), argument.end(), [](unsigned char c) { return c < 32 || c == 127; })) return "";  // Can't be typed.
+        command += (command.empty() ? "" : " ") + quote_if_needed(argument);
+    }
+    return command;
+}
+// A folder that was deleted while a shell was in it can't be opened again, but
+// the closest one above it can.
+std::string existing_directory(std::string directory) {
+    std::error_code error;
+    if (fs::is_directory(directory, error) || !directory.starts_with("/")) return directory;
+    const std::string deleted = " (deleted)";
+    if (directory.ends_with(deleted)) directory.resize(directory.size() - deleted.size());
+    fs::path path(directory);
+    while (path.has_relative_path() && !fs::is_directory(path, error)) path = path.parent_path();
+    return path.string();
+}
 std::set<std::string> saved_panes(const fs::path& last, bool check_directories) {
     const auto text = read_file(last);
     std::istringstream input(text);
@@ -348,17 +438,20 @@ std::set<std::string> live_panes(const std::string& name) {
     while (std::getline(input, line)) if (!line.empty()) result.insert(line);
     return result;
 }
-void normalize_snapshot_directories(const std::string& name, const fs::path& last) {
+// Corrects what the plugin wrote about each pane: it escapes spaces in folders,
+// drops backslashes from titles, and finds commands by the first digits of their process id, without quotes.
+void normalize_snapshot(const std::string& name, const fs::path& last) {
     const auto response = tmux(name, {"list-panes", "-a", "-F",
-        "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_current_path}"}, OutputCapture::complete);
+        "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}\t#{pane_title}\t#{pane_current_path}"}, OutputCapture::complete);
     check(response, "Cannot inspect saved directories");
-    std::map<std::string, std::string> directories;
+    struct Live { std::string pid, title, directory; };
+    std::map<std::string, Live> panes;
     std::istringstream live(response.output);
     std::string line;
     while (std::getline(live, line)) {
         const auto fields = split_tabs(line);
-        if (fields.size() != 4) throw std::runtime_error("Unsupported tab in a pane name or directory.");
-        directories[fields[0] + "\t" + fields[1] + "\t" + fields[2]] = fields[3];
+        if (fields.size() != 6) throw std::runtime_error("Unsupported tab in a pane name or directory.");
+        panes[fields[0] + "\t" + fields[1] + "\t" + fields[2]] = {fields[3], fields[4], fields[5]};
     }
     const auto original = read_file(last);
     std::istringstream input(original);
@@ -366,12 +459,14 @@ void normalize_snapshot_directories(const std::string& name, const fs::path& las
     while (std::getline(input, line)) {
         auto fields = split_tabs(line);
         if (fields.size() >= 11 && fields[0] == "pane") {
-            const auto key = fields[1] + "\t" + fields[2] + "\t" + fields[5];
-            const auto found = directories.find(key);
-            if (found == directories.end()) throw std::runtime_error("A saved pane no longer exists.");
-            // Current resurrect versions escape spaces while saving. Restore
-            // uses quoted directory arguments; use the actual tmux path.
-            fields[7] = ":" + found->second;
+            const auto found = panes.find(fields[1] + "\t" + fields[2] + "\t" + fields[5]);
+            if (found == panes.end()) throw std::runtime_error("A saved pane no longer exists.");
+            if (!found->second.title.empty()) fields[6] = found->second.title;
+            fields[7] = ":" + existing_directory(found->second.directory);
+            if (const auto command = foreground_command(found->second.pid)) {
+                fields.resize(11);
+                fields[10] = ":" + *command;
+            }
             for (std::size_t i = 0; i < fields.size(); ++i) {
                 if (i) output << '\t';
                 output << fields[i];
@@ -380,6 +475,49 @@ void normalize_snapshot_directories(const std::string& name, const fs::path& las
         } else output << line << '\n';
     }
     if (output.str() != original) write_atomic(fs::canonical(last), output.str());
+}
+// The plugin restores from copies in this folder instead of the snapshot itself.
+fs::path restoring_directory(const Paths& paths, const std::string& name) { return paths.project_state(name) / "restoring"; }
+constexpr const char* restore_hook = "@resurrect-hook-pre-restore-pane-processes";
+struct SnapshotSize { int width{80}, height{24}; };
+// Folders, names and titles reach tmux through the plugin, which drops their
+// backslashes, and tmux would run a #(command) in them. The first copy has them
+// escaped. The second doesn't, and takes its place before programs are started.
+SnapshotSize prepare_restore(const Paths& paths, const std::string& name) {
+    const auto directory = restoring_directory(paths, name);
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto text = read_file(paths.snapshots(name) / "last");
+    const auto backslashes = [](const std::string& value, int times) {
+        std::string result;
+        for (const char c : value) result += c == '\\' ? std::string(static_cast<std::size_t>(times), c) : std::string(1, c);
+        return result;
+    };
+    SnapshotSize size;
+    std::map<std::string, int> panes;
+    std::istringstream input(text);
+    std::ostringstream escaped;
+    for (std::string line; std::getline(input, line);) {
+        auto fields = split_tabs(line);
+        if (fields[0] == "pane" && fields.size() >= 11) {  // Read twice by the plugin.
+            for (const std::size_t i : {6, 7}) fields[i] = backslashes(format_escape(fields[i]), 4);
+            // Panes are first split one below the other, each with a line in between.
+            size.height = std::max(size.height, 2 * ++panes[fields[1] + "\t" + fields[2]] + 2);
+        } else if (fields[0] == "window" && fields.size() >= 7) {
+            fields[3] = backslashes(format_escape(fields[3]), 2);
+            int width = 0, height = 0;
+            if (const auto comma = fields[6].find(','); comma != std::string::npos &&
+                std::sscanf(fields[6].c_str() + comma, ",%dx%d", &width, &height) == 2) {
+                size.width = std::clamp(width, size.width, 1000);
+                size.height = std::clamp(height, size.height, 1000);
+            }
+        }
+        for (std::size_t i = 0; i < fields.size(); ++i) escaped << (i ? "\t" : "") << fields[i];
+        escaped << '\n';
+    }
+    write_atomic(directory / "last", escaped.str());
+    write_atomic(directory / "plain", text);
+    return size;
 }
 void restore_selection(const std::string& name, const fs::path& last) {
     // Resurrect normally runs inside an attached client. Its switch-client calls
@@ -393,6 +531,11 @@ void restore_selection(const std::string& name, const fs::path& last) {
         if (fields.size() >= 11 && fields[0] == "pane" && fields[8] == "1") {
             tmux_check(name, {"select-pane", "-t", "=" + fields[1] + ":" + fields[2] + "." + fields[5]},
                        "Cannot restore active pane");
+            if (fields[4].find('Z') != std::string::npos) {  // Selecting a pane ends the zoom.
+                const auto target = "=" + fields[1] + ":" + fields[2] + "." + fields[5];
+                if (trim(tmux(name, {"display-message", "-p", "-t", target, "#{window_zoomed_flag}"}, OutputCapture::complete).output) == "0")
+                    (void)tmux(name, {"resize-pane", "-Z", "-t", target});
+            }
         } else if (fields.size() >= 8 && fields[0] == "window" &&
                    (fields[4] == "1" || fields[5].find('*') != std::string::npos)) {
             windows.push_back("=" + fields[1] + ":" + fields[2]);
@@ -417,6 +560,10 @@ std::string current_project(const Paths& paths) {
 // for the most recent save only. The bundled plugin could save it too, but would
 // include the screens of programs like Vim, and lose the text of renamed projects.
 fs::path output_directory(const Paths& paths, const std::string& name) { return paths.project_state(name) / "output"; }
+// Where the plugin expects the text while it restores.
+fs::path replay_directory(const Paths& paths, const std::string& name) { return restoring_directory(paths, name) / "restore/pane_contents"; }
+// Names the snapshot the text belongs to. With any other one, it could end up in the wrong panes.
+constexpr const char* output_snapshot = "snapshot";
 constexpr const char* saved_line = "── Saved ";
 
 // Runs tmux commands on one particular server.
@@ -426,7 +573,8 @@ std::string captured_text(const TmuxServer& server, const std::string& pane, boo
     const auto capture = [&](std::vector<std::string> args) {
         args.insert(args.begin(), {"capture-pane", "-e", "-p", "-J", "-t", pane});
         const auto result = server(std::move(args));
-        return result.exit_code == 0 ? result.output : "";
+        check(result, "Cannot read the text of pane " + pane);
+        return result.output;
     };
     // While a full-screen program runs, -a gives the screen it will return to.
     const auto raw = !full_screen ? capture({"-S", oldest})
@@ -434,35 +582,94 @@ std::string captured_text(const TmuxServer& server, const std::string& pane, boo
     std::string text;
     std::vector<std::size_t> ends;  // Where each line that isn't blank ends.
     std::size_t saved_at = std::string::npos, lines_since_saved = 0;
+    // tmux carries colors and line drawing over from line to line. Here each line
+    // starts and ends them itself, so that they can't spread or be cut off.
+    Style style;
+    bool drawing = false;
     std::istringstream input(raw);
     for (std::string line; std::getline(input, line);) {
-        while (!line.empty() && line.back() == ' ') line.pop_back();
         const auto start = text.size();
-        for (const char c : line)  // Line drawing, spelled so that it can be replayed.
-            text += c == '\016' ? "\033(0" : c == '\017' ? "\033(B" : std::string(1, c);
-        if (!line.empty()) { ends.push_back(text.size()); ++lines_since_saved; }
+        if (!style.plain()) text += style.sequence();
+        if (drawing) text += "\033(0";
+        bool blank = true;
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (c == '\016' || c == '\017') { drawing = c == '\016'; text += drawing ? "\033(0" : "\033(B"; continue; }
+            if (c == '\033' && i + 1 < line.size() && line[i + 1] == '[') {
+                const auto end = line.find('m', i);
+                if (end != std::string::npos) {
+                    style.apply(line.substr(i + 2, end - i - 2));
+                    text.append(line, i, end - i + 1);
+                    i = end;
+                    continue;
+                }
+            }
+            if (c != ' ') blank = false;
+            text += c;
+        }
+        if (!style.has_background()) while (text.size() > start && text.back() == ' ') text.pop_back();
+        if (drawing) text += "\033(B";
+        if (!style.plain()) text += "\033[0m";
+        if (!blank) { ends.push_back(text.size()); ++lines_since_saved; }
         if (line.find(saved_line) != std::string::npos) { saved_at = start; lines_since_saved = 0; }
         text += '\n';
     }
     if (ends.empty()) return "";
     text.resize(ends.back());
-    // Nothing but a new prompt since the last restore: don't pile up more of them.
-    if (saved_at != std::string::npos && lines_since_saved <= 1) text.resize(saved_at);
+    // Nothing but a new prompt, of up to two lines, since the last restore: don't pile up more of them.
+    if (saved_at != std::string::npos && lines_since_saved <= 2) text.resize(saved_at);
     else text += "\n";
     const auto now = std::time(nullptr);
     char date[64]{};
     if (std::tm local{}; ::localtime_r(&now, &local)) std::strftime(date, sizeof date, "%Y-%m-%d %H:%M", &local);
-    return text + "\033[0;2m" + saved_line + date + " ──\033[0m\n";
+    return text + "\033(B\033[0;2m" + saved_line + date + " ──\033[0m\n";
+}
+void write_output(const fs::path& directory, const std::string& file, const std::string& text) {
+    if (file.find('/') != std::string::npos || file.size() > 240) return;  // Can't be a file name.
+    std::ofstream out(directory / file);
+    out << text;
+    out.close();
+    if (!out) throw std::runtime_error("Cannot write to " + directory.string());
+}
+// Removes what interrupted saves and restores left behind.
+void remove_output_leftovers(const Paths& paths, const std::string& name) {
+    std::error_code ignored;
+    fs::remove_all(restoring_directory(paths, name), ignored);
+    fs::remove_all(paths.snapshots(name) / "restore", ignored);  // Where versions before 0.10.1 kept it.
+    fs::remove(paths.snapshots(name) / "pane_contents.tar.gz", ignored);  // From the plugin's own option.
+    std::vector<fs::path> partial;
+    for (const auto& entry : fs::directory_iterator(paths.project_state(name), ignored))
+        if (entry.path().filename().string().starts_with("output.new-")) partial.push_back(entry.path());
+    for (const auto& path : partial) fs::remove_all(path, ignored);
+}
+// How many panes have started since the restore, each of which adds a line.
+std::size_t started_panes(const Paths& paths, const std::string& name) {
+    std::ifstream done(replay_directory(paths, name) / "done");
+    std::size_t count = 0;
+    for (std::string line; std::getline(done, line);) ++count;
+    return count;
 }
 void save_output(const Paths& paths, const std::string& name) {
     const auto directory = output_directory(paths, name);
-    if (!read_project(paths, name).terminal_output) { fs::remove_all(directory); return; }
+    if (!read_project(paths, name).terminal_output) {
+        remove_output_leftovers(paths, name);
+        fs::remove_all(directory);
+        return;
+    }
+    // Shells that take long to start may not have shown the restored text yet.
+    if (const auto expected = server_option(name, "@mtxsave_replaying"); !expected.empty()) {
+        std::error_code error;
+        const auto since = fs::last_write_time(replay_directory(paths, name), error);
+        if (!error && started_panes(paths, name) < static_cast<std::size_t>(std::atoi(expected.c_str())) &&
+            fs::file_time_type::clock::now() - since < std::chrono::minutes(1)) return;
+        (void)tmux(name, {"set-option", "-gu", "@mtxsave_replaying"});
+    }
+    remove_output_leftovers(paths, name);
     const auto panes = tmux(name, {"list-panes", "-a", "-F",
         "#{pane_id} #{alternate_on} #{history_size} #{window_index}.#{pane_index} #{session_name}"}, OutputCapture::complete);
     check(panes, "Cannot list panes");
     const TmuxServer server = [&](std::vector<std::string> args) { return tmux(name, std::move(args), OutputCapture::complete); };
     const auto fresh = directory.string() + ".new-" + std::to_string(::getpid());
-    fs::remove_all(fresh);
     try {
         fs::create_directories(fresh);
         std::istringstream lines(panes.output);
@@ -470,11 +677,16 @@ void save_output(const Paths& paths, const std::string& name) {
             std::istringstream fields(line);
             std::string id, position, session;
             int full_screen = 0, history = 0;
-            if (!(fields >> id >> full_screen >> history >> position) || !std::getline(fields >> std::ws, session)) continue;
-            if (session.find('/') != std::string::npos) continue;  // Can't be a file name.
-            if (const auto text = captured_text(server, id, full_screen != 0, history > 0); !text.empty())
-                std::ofstream(fs::path(fresh) / (session + ":" + position)) << text;
+            if (!(fields >> id >> full_screen >> history >> position) || !fields.get() || !std::getline(fields, session)) continue;
+            std::string text;
+            try { text = captured_text(server, id, full_screen != 0, history > 0); }
+            catch (const std::exception&) {
+                if (!running(name)) throw;  // Keep what was saved before.
+                continue;                   // Only this pane has closed.
+            }
+            if (!text.empty()) write_output(fresh, session + ":" + position, text);
         }
+        write_output(fresh, output_snapshot, fs::read_symlink(paths.snapshots(name) / "last").string() + "\n");
         fs::remove_all(directory);
         fs::rename(fresh, directory);
     } catch (...) {
@@ -482,36 +694,106 @@ void save_output(const Paths& paths, const std::string& name) {
         fs::remove_all(fresh, ignored);
         throw;
     }
-    // Left by the plugin's own option, which some people had turned on.
-    std::error_code ignored;
-    fs::remove(paths.snapshots(name) / "pane_contents.tar.gz", ignored);
 }
-// Has the next restore replay saved output. The plugin starts each pane with a
-// command that prints its file and then becomes a shell.
-void prepare_output(const Paths& paths, const std::string& name) {
-    const auto target = paths.snapshots(name) / "restore/pane_contents";
+// Puts back the settings that prepare_output changes for the duration of a restore.
+void reset_output_options(const std::string& name) {
+    (void)tmux(name, {"set-option", "-g", capture_option, "off"});
+    if (const auto original = server_option(name, "@mtxsave_default_command"); !original.empty())
+        (void)tmux(name, {"set-option", "-g", "default-command", original.substr(1), ";", "set-option", "-gu", "@mtxsave_default_command"});
+}
+// Has the next restore of `panes` panes replay saved output. The plugin starts
+// each pane with a command that prints its file and then runs default-command.
+void prepare_output(const Paths& paths, const std::string& name, std::size_t panes) {
+    const auto target = replay_directory(paths, name);
     const auto directory = output_directory(paths, name);
-    fs::remove_all(target);
-    const bool from_plugin = fs::exists(paths.snapshots(name) / "pane_contents.tar.gz");
-    if (!fs::is_directory(directory) && !from_plugin) return;
+    // From the plugin's own option, which someone may have used before mtxsave saved output.
+    if (!fs::is_directory(directory)) {
+        const auto archive = paths.snapshots(name) / "pane_contents.tar.gz";
+        if (!fs::exists(archive)) return;
+        fs::copy_file(archive, restoring_directory(paths, name) / "pane_contents.tar.gz");
+    }
+    if (fs::is_regular_file(directory / output_snapshot) &&
+        trim(read_file(directory / output_snapshot)) != fs::read_symlink(paths.snapshots(name) / "last").string()) return;
     if (target.string().find('\'') != std::string::npos) return;  // The plugin puts it in single quotes.
     fs::create_directories(target);
     if (fs::is_directory(directory))
         for (const auto& entry : fs::directory_iterator(directory))
-            if (const auto file = entry.path().filename().string(); file.find('\'') == std::string::npos)
+            if (const auto file = entry.path().filename().string(); file != output_snapshot && file.find('\'') == std::string::npos)
                 fs::copy_file(entry.path(), target / ("pane-" + file));
-    tmux_check(name, {"set-option", "-g", capture_option, "on"}, "Cannot restore terminal output");
-    // Without a default-command, tmux runs login shells. The plugin only does so for Bash.
-    const auto option = [&](const std::string& key) { return trim(tmux(name, {"show-options", "-gv", key}, OutputCapture::complete).output); };
-    const auto shell = option("default-shell");
+    // The plugin puts "exec" before default-command, which only a plain command
+    // survives. This script runs it the way tmux does, and tells when the text has been printed.
+    const auto shell = server_option(name, "default-shell"), command = server_option(name, "default-command");
     const std::set<std::string> known{"bash", "zsh", "fish", "sh", "dash", "ksh", "mksh"};
-    if (option("default-command").empty() && known.contains(fs::path(shell).filename().string()))
-        (void)tmux(name, {"set-option", "-g", "default-command", shell + " -l", ";", "set-option", "-g", "@mtxsave_default_command", "1"});
+    const auto script = paths.project_state(name) / "start-shell";
+    write_atomic(script, "# Starts the shell of a restored pane.\n{ echo >> " + shell_quote((target / "done").string()) + "; } 2>/dev/null\nexec " +
+        shell_quote(shell) + (!command.empty() ? " -c " + shell_quote(command)
+                              : known.contains(fs::path(shell).filename().string()) ? " -l" : "") + "\n");  // As a login shell.
+    tmux_check(name, {"set-option", "-g", "@mtxsave_default_command", "=" + command, ";",
+                      "set-option", "-g", "default-command", "/bin/sh " + shell_quote(script.string()), ";",
+                      "set-option", "-g", "@mtxsave_replaying", std::to_string(panes), ";",
+                      "set-option", "-g", capture_option, "on"}, "Cannot restore terminal output");
 }
-void finish_output(const std::string& name) {
-    (void)tmux(name, {"set-option", "-g", capture_option, "off"});
-    if (!trim(tmux(name, {"show-options", "-gqv", "@mtxsave_default_command"}, OutputCapture::complete).output).empty())
-        (void)tmux(name, {"set-option", "-g", "default-command", "", ";", "set-option", "-gu", "@mtxsave_default_command"});
+void finish_output(const Paths& paths, const std::string& name) {
+    reset_output_options(name);
+    const auto expected = server_option(name, "@mtxsave_replaying");
+    std::error_code ignored;
+    if (expected.empty()) { fs::remove_all(restoring_directory(paths, name), ignored); return; }
+    // Usually over at once. Otherwise a later save cleans up.
+    for (int i = 0; i < 100; ++i) {
+        if (started_panes(paths, name) >= static_cast<std::size_t>(std::atoi(expected.c_str()))) {
+            (void)tmux(name, {"set-option", "-gu", "@mtxsave_replaying"});
+            fs::remove_all(restoring_directory(paths, name), ignored);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+// Runs one of the plugin's scripts. If it is interrupted, the script it uses to
+// show progress would go on forever, so this stops that too.
+ProcessResult run_plugin(const std::string& name, const fs::path& script) {
+    const auto environment = plugin_environment(name);
+    const auto result = run({"bash", script.string()}, OutputCapture::diagnostic, environment);
+    if (result.exit_code == 0) return result;
+    const auto server = "TMUX=" + environment.front().second.value_or("");
+    std::error_code error;
+    for (const auto& process : fs::directory_iterator("/proc", error)) {
+        const auto pid = std::atoi(process.path().filename().c_str());
+        if (pid <= 1) continue;
+        try {
+            if (read_file(process.path() / "cmdline").find("tmux_spinner.sh") != std::string::npos &&
+                ('\0' + read_file(process.path() / "environ")).find('\0' + server + '\0') != std::string::npos) ::kill(pid, SIGKILL);
+        } catch (const std::exception&) {}  // Gone, or someone else's.
+    }
+    return result;
+}
+// Fills a new server from the snapshot.
+void restore_snapshot(const Paths& paths, const Project& project, const fs::path& plugin, std::size_t panes) {
+    const auto& name = project.name;
+    const auto size = prepare_restore(paths, name);
+    const auto directory = restoring_directory(paths, name);
+    const auto user_hook = server_option(name, restore_hook), user_size = server_option(name, "default-size");
+    // The hook runs in the plugin's shell. Its cleanup would delete the output before a slow shell has shown it.
+    const auto hook = "cleanup_restored_pane_contents() { :; }; mv -f " + shell_quote((directory / "plain").string()) + " " +
+                      shell_quote((directory / "last").string()) + "; " + user_hook;
+    tmux_check(name, {"set-option", "-g", restore_hook, hook, ";", "set-option", "-g", "@resurrect-dir", directory.string()}, "Cannot prepare restoring");
+    // As large as the windows were, so that all their panes fit. Needs tmux 3.1.
+    if (!user_size.empty())
+        (void)tmux(name, {"set-option", "-g", "default-size", std::to_string(size.width) + "x" + std::to_string(size.height)});
+    if (project.terminal_output) {
+        try { prepare_output(paths, name, panes); }
+        catch (const std::exception& error) {
+            reset_output_options(name);
+            std::error_code ignored;
+            fs::remove_all(replay_directory(paths, name), ignored);
+            std::cerr << "mtxsave: Restoring without the terminal output: " << error.what() << "\n";
+        }
+    }
+    check(run_plugin(name, plugin / "scripts/restore.sh"), "Restoration failed");
+    if (!user_size.empty()) (void)tmux(name, {"set-option", "-g", "default-size", user_size});
+    if (user_hook.empty()) (void)tmux(name, {"set-option", "-gu", restore_hook});
+    else (void)tmux(name, {"set-option", "-g", restore_hook, user_hook});
+    tmux_check(name, {"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()}, "Cannot set snapshot directory");
+    finish_output(paths, name);
 }
 // Points the `last` snapshot link at target, replacing the link atomically.
 void point_last_at(const fs::path& last, const fs::path& target) {
@@ -539,7 +821,7 @@ public:
 private:
     sigset_t previous_{};
 };
-void save_project(const Paths& paths, const std::string& name, bool quiet) {
+void save_project(const Paths& paths, const std::string& name, bool quiet, bool stopping = false) {
     validate_name(name);
     require_executable("tmux");
     const auto plugin = require_plugin();
@@ -548,6 +830,8 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
     if (!fs::exists(paths.project_state(name)) && !running(name)) throw std::runtime_error(not_running);
     ProjectLock lock(paths, name);
     if (!running(name)) throw std::runtime_error(not_running);
+    if (!server_option(name, starting_option).empty())
+        throw std::runtime_error("Opening '" + name + "' was interrupted, so it wasn't saved. Open it again to restore it.");
     prepare_snapshot_directory(paths, name);
     tmux_check(name, {"set-option", "-g", "@resurrect-dir", paths.snapshots(name).string()}, "Cannot set snapshot directory");
     const auto last = paths.snapshots(name) / "last";
@@ -615,7 +899,7 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
             if (floor<seconds>(previous_save) == floor<seconds>(now))
                 std::this_thread::sleep_until(floor<seconds>(now) + seconds(1) + milliseconds(20));
         }
-        check(run({"bash", (plugin / "scripts/save.sh").string()}, OutputCapture::diagnostic, plugin_environment(name)), "Saving failed");
+        check(run_plugin(name, plugin / "scripts/save.sh"), "Saving failed");
         if (!fs::is_regular_file(marker))
             throw std::runtime_error("Resurrect did not complete saving. The previous snapshot was retained.");
         if (!fs::is_regular_file(layout_marker))
@@ -623,7 +907,7 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
                                      ". The previous snapshot was retained.");
         if (!fs::is_regular_file(last))
             throw std::runtime_error("Resurrect did not produce a snapshot. Check the plugin and tmux versions.");
-        normalize_snapshot_directories(name, last);
+        normalize_snapshot(name, last);
         const auto expected = live_panes(name);
         if (saved_panes(last, false) != expected)
             throw std::runtime_error("Snapshot does not contain all current panes. Saving was not verified.");
@@ -657,7 +941,11 @@ void save_project(const Paths& paths, const std::string& name, bool quiet) {
     }
     // The snapshot is safe by now, so this must not turn the save into a failure.
     try { save_output(paths, name); }
-    catch (const std::exception& error) { if (!quiet) std::cerr << "mtxsave: Terminal output was not saved: " << error.what() << "\n"; }
+    catch (const std::exception& error) {
+        if (stopping) throw std::runtime_error("Not stopped, because its terminal output can't be saved: " + std::string(error.what()) +
+                                               "\nTo stop it anyway, use: mtxsave kill " + name);
+        if (!quiet) std::cerr << "mtxsave: Terminal output was not saved: " << error.what() << "\n";
+    }
     if (!quiet) std::cout << "Saved " << name << "\n";
 }
 // Runs an on_start or on_stop command in the project's root. Returns its exit code.
@@ -665,7 +953,8 @@ int run_project_command(const Project& project, const std::string& command) {
     std::cout << "$ " << command << std::endl;
     const UserUmask restored;
     return run({"bash", "-c", "cd -- \"$1\" && eval \"$2\"", "bash", project.root.string(), command}, OutputCapture::inherit,
-               {{"TMUX", std::nullopt}, {"TMUX_PANE", std::nullopt}, {"MTXSAVE_PROJECT", project.name}}).exit_code;
+               {{"TMUX", std::nullopt}, {"TMUX_PANE", std::nullopt}, {"MTXSAVE_PROJECT", project.name},
+                {command_variable, project.name + ":" + std::to_string(::getpid())}}).exit_code;
 }
 void kill_project(const Paths& paths, const std::string& name, const std::string& done = "Killed") {
     validate_name(name);
@@ -677,14 +966,19 @@ void kill_project(const Paths& paths, const std::string& name, const std::string
     if (!running(name)) throw std::runtime_error("Project '" + name + "' is not running.");
     // A broken configuration must not keep a project from being stopped.
     std::optional<Project> project;
-    try { project = read_project(paths, name); } catch (const std::exception&) {}
-    // Run from inside the project, this loses its terminal together with the server.
-    const bool inside = enclosing_project() == name;
-    if (inside) std::signal(SIGHUP, SIG_IGN);
+    try { project = read_project(paths, name); }
+    catch (const std::exception& error) { std::cerr << "mtxsave: An on_stop command won't run: " << error.what() << "\n"; }
+    // From here on the rest must happen too, such as on_stop, even if the terminal
+    // closes. tmux also ends the commands it runs itself when it stops. Commands
+    // started from here get the default back, except for the closing terminal.
+    std::signal(SIGHUP, SIG_IGN);
+    for (const int signal : {SIGTERM, SIGPIPE}) std::signal(signal, [](int) {});
     tmux_check(name, {"kill-server"}, "Cannot stop project '" + name + "'");
-    if (inside)
+    // Run from inside the project, this loses its terminal together with the server.
+    if (enclosing_project() == name)
         if (const int null = ::open("/dev/null", O_RDWR | O_CLOEXEC); null >= 0)
-            for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) ::dup2(null, fd);
+            for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
+                if (struct stat file{}; ::fstat(fd, &file) < 0 || !S_ISREG(file.st_mode)) ::dup2(null, fd);
     try_refresh_alerts(paths);
     std::cout << done << " " << name << "\n";
     if (project && !project->on_stop.empty())
@@ -693,7 +987,7 @@ void kill_project(const Paths& paths, const std::string& name, const std::string
 }
 // Saves a project, and stops it if that worked.
 void stop_project(const Paths& paths, const std::string& name) {
-    save_project(paths, name, true);
+    save_project(paths, name, true, true);
     kill_project(paths, name, "Stopped");
 }
 int stop_all_projects(const Paths& paths) {
@@ -824,6 +1118,14 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     for (const char* record : {"last-project", "previous-project"})
         if (const auto file = paths.state / record; fs::is_regular_file(file) && trim(read_file(file)) == old_name)
             write_atomic(file, new_name + "\n");
+    if (executable("tmux"))  // Running projects remember which one a terminal came from.
+        for (const auto& name : configured_projects(paths, false)) {
+            if (!running(name)) continue;
+            std::istringstream options(tmux(name, {"show-options", "-g"}, OutputCapture::complete).output);
+            for (std::string line; std::getline(options, line);)
+                if (const auto space = line.find(' '); line.starts_with(previous_option) && line.substr(space + 1) == old_name)
+                    (void)tmux(name, {"set-option", "-g", line.substr(0, space), new_name});
+        }
     // Best effort: the old state folder now holds only its lock file.
     std::error_code ignored;
     fs::remove(old_state / "lock", ignored);
@@ -836,7 +1138,7 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
 // tmux.conf don't matter.
 void create_workspace(const Paths& paths, const Project& project) {
     const auto& name = project.name;
-    const auto root = project.root.string();
+    const auto root = format_escape(project.root.string());
     // Runs a tmux command that prints the id of what it created.
     const auto create = [&](std::vector<std::string> args, const std::string& context) {
         const auto result = tmux(name, std::move(args), OutputCapture::complete);
@@ -851,7 +1153,8 @@ void create_workspace(const Paths& paths, const Project& project) {
             // The first command starts the server, so it loads the project's tmux.conf.
             const UserUmask restored;  // The server passes its umask on to every pane.
             window_id = first_window = create({"-f", (paths.project_state(name) / "tmux.conf").string(),
-                "new-session", "-d", "-s", name, "-n", window.name, "-c", root, "-P", "-F", "#{window_id}"},
+                "new-session", "-d", "-s", name, "-n", window.name, "-c", root, "-P", "-F", "#{window_id}", ";",
+                "set-option", "-g", starting_option, "1"},
                 "Cannot create the project session");
         } else {
             window_id = create({"new-window", "-d", "-t", "=" + name + ":", "-n", window.name, "-c", root,
@@ -906,22 +1209,58 @@ void switch_project(const Paths& paths, const std::string& from, const std::stri
     if (!client.empty()) args.insert(args.end(), {"-t", client});
     check(run(args), "Cannot switch to " + to);
 }
+// Where a terminal came from is kept for each one, as several can show the same project.
+std::string previous_option_of(const std::string& terminal) {
+    std::string option = std::string(previous_option) + "_";
+    for (const char c : terminal) option += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+    return option;
+}
 // The project to go back to: inside one, where it was switched to from, or else
 // the one used before.
-std::string previous_project(const Paths& paths) {
+std::string previous_project(const Paths& paths, std::string client) {
     const auto current = enclosing_project();
     std::vector<std::string> candidates;
-    if (current) candidates.push_back(trim(tmux(*current, {"show-options", "-gqv", previous_option}, OutputCapture::complete).output));
-    for (const char* record : {"last-project", "previous-project"}) {
-        if (!current && std::string(record) == "last-project") continue;  // That is what plain mtxsave opens.
-        if (const auto file = paths.state / record; fs::is_regular_file(file)) candidates.push_back(trim(read_file(file)));
+    const auto record = [&](const char* name) {
+        const auto file = paths.state / name;
+        return fs::is_regular_file(file) ? trim(read_file(file)) : "";
+    };
+    const auto last = record("last-project");
+    if (current) {
+        // TMUX and TMUX_PANE are kept, so tmux finds the terminal this was run from.
+        if (client.empty()) client = trim(run({"tmux", "display-message", "-p", "#{client_name}"}, OutputCapture::complete).output);
+        candidates = {server_option(*current, previous_option_of(client)), server_option(*current, previous_option), last};
     }
-    for (const auto& name : candidates)
-        if (is_valid_name(name) && name != current && fs::is_regular_file(paths.project(name))) return name;
+    candidates.push_back(record("previous-project"));
+    for (const auto& name : candidates)  // Outside a project, plain mtxsave opens the last one.
+        if (is_valid_name(name) && name != current && (current || name != last) && fs::is_regular_file(paths.project(name))) return name;
     throw std::runtime_error("There is no previous project yet.");
 }
 // `client` is the terminal to switch, if not the one this runs in. `from` is the
 // project it is coming from.
+// Ctrl-C ends what is running in the terminal, but not this process, while this exists.
+class InterruptsNoted {
+public:
+    InterruptsNoted() {
+        noted_ = 0;
+        struct sigaction action{};
+        action.sa_handler = [](int) { noted_ = 1; };  // Without SA_RESTART, so that waiting for a key ends.
+        ::sigaction(SIGINT, &action, &previous_);
+    }
+    ~InterruptsNoted() { ::sigaction(SIGINT, &previous_, nullptr); }
+    InterruptsNoted(const InterruptsNoted&) = delete;
+    InterruptsNoted& operator=(const InterruptsNoted&) = delete;
+    bool noted() const { return noted_ != 0; }
+private:
+    static inline volatile std::sig_atomic_t noted_ = 0;
+    struct sigaction previous_{};
+};
+// Waits for Enter. Returns false on Ctrl-C and Ctrl-D.
+bool wait_for_enter() {
+    const InterruptsNoted interrupts;
+    for (char c = 0; ::read(STDIN_FILENO, &c, 1) == 1;)
+        if (c == '\n') return true;
+    return false;
+}
 void open_project(const Paths& paths, const std::string& name, bool no_attach, bool fresh,
                   const std::string& client = "", const std::string& from = "") {
     validate_name(name);
@@ -942,7 +1281,10 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
         }
         const auto plugin = require_plugin();
         prepare_config(paths, project);
+        if (running(name) && !server_option(name, starting_option).empty())
+            tmux_check(name, {"kill-server"}, "Cannot stop a tmux server that was interrupted while starting");
         if (running(name)) {
+            reset_output_options(name);
             configure_server(paths, project, plugin);
             // Go to the window that rang, unless someone is using the project in another terminal.
             const auto rang = ringing_windows(name);
@@ -951,40 +1293,46 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
                 (void)tmux(name, {"select-window", "-t", rang.front().id});
             std::cout << "Reusing running project " << name << "\n";
         } else {
-            if (!project.on_start.empty())
-                if (const int code = run_project_command(project, project.on_start)) {
+            const auto last = paths.snapshots(name) / "last";
+            const bool restore = !fresh && (fs::exists(last) || fs::is_symlink(last));
+            const auto expected = restore ? saved_panes(last, true) : std::set<std::string>{};
+            if (!restore && !fs::is_directory(project.root))
+                throw std::runtime_error("Project root does not exist: " + project.root.string());
+            if (!project.on_start.empty()) {
+                const InterruptsNoted interrupts;
+                const int code = run_project_command(project, project.on_start);
+                if (interrupts.noted()) throw std::runtime_error("Opening " + name + " was cancelled.");
+                if (code != 0) {
                     std::cerr << "mtxsave: The on_start command failed (exit " << code << ").\n";
                     if (!no_attach) {
                         std::cerr << "Press Enter to open " << name << " anyway, or Ctrl-C to cancel." << std::flush;
-                        std::string ignored;
-                        std::getline(std::cin, ignored);
+                        if (!wait_for_enter()) throw std::runtime_error("Opening " + name + " was cancelled.");
                     }
                 }
-            const auto last = paths.snapshots(name) / "last";
-            const bool has_snapshot = fs::exists(last) || fs::is_symlink(last);
-            if (has_snapshot && !fresh) {
-                const auto expected = saved_panes(last, true);
+            }
+            // Ctrl-C from here on takes effect when the project is either complete or gone.
+            const TerminationSignalsHeld signals_held;
+            if (restore) {
                 {
                     const UserUmask restored;  // The server passes its umask on to every pane.
                     tmux_check(name, {"-f", (paths.project_state(name) / "tmux.conf").string(),
-                                     "new-session", "-d", "-s", "0"}, "Cannot start restoration server");
+                                     "new-session", "-d", "-s", "0", ";", "set-option", "-g", starting_option, "1"},
+                               "Cannot start restoration server");
                 }
                 try {
                     configure_server(paths, project, plugin);
-                    if (project.terminal_output) prepare_output(paths, name);
-                    check(run({"bash", (plugin / "scripts/restore.sh").string()}, OutputCapture::diagnostic, plugin_environment(name)), "Restoration failed");
-                    finish_output(name);
+                    restore_snapshot(paths, project, plugin, expected.size());
                     if (live_panes(name) != expected)
                         throw std::runtime_error("Restoration did not recreate the saved panes. The snapshot was left untouched.");
                     restore_selection(name, last);
                 } catch (...) {
                     (void)tmux(name, {"kill-server"});
+                    std::error_code ignored;
+                    fs::remove_all(restoring_directory(paths, name), ignored);
                     throw;
                 }
                 std::cout << "Restored " << name << "\n";
             } else {
-                if (!fs::is_directory(project.root))
-                    throw std::runtime_error("Project root does not exist: " + project.root.string());
                 try {
                     create_workspace(paths, project);
                     configure_server(paths, project, plugin);
@@ -994,12 +1342,17 @@ void open_project(const Paths& paths, const std::string& name, bool no_attach, b
                 }
                 std::cout << "Created workspace for " << name << "\n";
             }
+            tmux_check(name, {"set-option", "-gu", starting_option}, "Cannot finish starting " + name);
         }
         const auto last_project = paths.state / "last-project";
         if (const auto before = fs::is_regular_file(last_project) ? trim(read_file(last_project)) : ""; !before.empty() && before != name)
             write_atomic(paths.state / "previous-project", before + "\n");
         write_atomic(last_project, name + "\n");
-        if (!from.empty() && from != name) (void)tmux(name, {"set-option", "-g", previous_option, from});
+        const char* terminal = no_attach ? nullptr : ::ttyname(STDIN_FILENO);
+        if (!from.empty() && from != name) {
+            (void)tmux(name, {"set-option", "-g", previous_option, from});
+            if (terminal) (void)tmux(name, {"set-option", "-g", previous_option_of(terminal), from});
+        } else if (terminal) (void)tmux(name, {"set-option", "-gu", previous_option_of(terminal)});  // From an older terminal.
     } // Release the lock before attaching: the detach hook needs it to save.
     try_refresh_alerts(paths);
     if (!no_attach) attach(name);
@@ -1036,14 +1389,18 @@ void list_projects(const Paths& paths) {
         std::cout << "\n";
     }
 }
-void create_project(const Paths& paths, const std::string& name, fs::path root) {
-    validate_name(name);
+fs::path checked_root(fs::path root) {
     if (!fs::is_directory(root)) throw std::runtime_error("Project root does not exist: " + root.string());
     root = fs::canonical(root);
     if (root.string().find_first_of("\r\n") != std::string::npos)
         throw std::runtime_error("Project root cannot contain a newline.");
     if (trim(root.string()) != root.string())
         throw std::runtime_error("Project root cannot end in whitespace; project configuration values are trimmed.");
+    return root;
+}
+void create_project(const Paths& paths, const std::string& name, fs::path root) {
+    validate_name(name);
+    root = checked_root(root);
     ProjectLock lock(paths, name);
     if (fs::exists(paths.project(name))) throw std::runtime_error("Project already exists: " + name + ". Existing configuration was left untouched.");
     write_atomic(paths.project(name), project_template(root));
@@ -1093,7 +1450,7 @@ void adopt_session(const Paths& paths, std::string name) {
     const char* inside = std::getenv("TMUX");
     if (!inside || !*inside) throw std::runtime_error("Run this inside the tmux session you want to turn into a project.");
     if (const auto current = enclosing_project()) throw std::runtime_error("This session already belongs to the project '" + *current + "'.");
-    const auto plugin = require_plugin();
+    (void)require_plugin();
     const TmuxServer server = [](std::vector<std::string> args) {
         args.insert(args.begin(), "tmux");
         return run(args, OutputCapture::complete);  // TMUX leads to the right server.
@@ -1105,20 +1462,21 @@ void adopt_session(const Paths& paths, std::string name) {
         while (!text.empty() && text.back() == '\n') text.pop_back();
         return text;
     };
-    const char* own_pane = std::getenv("TMUX_PANE");
-    std::vector<std::string> here;
-    if (own_pane && *own_pane) here = {"-t", own_pane};
-    const auto session_value = [&](const std::string& format) {
-        std::vector<std::string> args{"display-message", "-p"};
-        args.insert(args.end(), here.begin(), here.end());
-        args.push_back(format);
-        return ask_tmux(args);
-    };
-    const auto session = session_value("#{session_id}"), session_name = session_value("#{session_name}");
+    // TMUX ends in the number of the session. Without it tmux would guess, and
+    // take the one used last. A pane may have moved to another session since.
+    const std::string context = inside;
+    auto session = "$" + context.substr(context.rfind(',') + 1);
+    if (const char* own_pane = std::getenv("TMUX_PANE"); own_pane && *own_pane) {
+        const auto panes = "\n" + server({"list-panes", "-s", "-t", session, "-F", "#{pane_id}"}).output;
+        if (panes.find("\n" + std::string(own_pane) + "\n") == std::string::npos)
+            session = ask_tmux({"display-message", "-p", "-t", own_pane, "#{session_id}"});
+    }
+    const auto session_value = [&](const std::string& format) { return ask_tmux({"display-message", "-p", "-t", session + ":", format}); };
+    const auto session_name = session_value("#{session_name}");
     fs::path root = session_value("#{session_path}");
     std::error_code error;
     if (!fs::is_directory(root, error)) root = fs::current_path();
-    root = fs::canonical(root);
+    root = checked_root(root);
     if (name.empty()) {
         // tmux numbers sessions that weren't given a name. The folder says more.
         const bool numbered = std::all_of(session_name.begin(), session_name.end(), [](unsigned char c) { return std::isdigit(c); });
@@ -1132,7 +1490,6 @@ void adopt_session(const Paths& paths, std::string name) {
     struct Pane { std::string id, title, directory, command, full_command; bool active, full_screen, history; };
     struct SourceWindow { std::string index, name, flags, layout, automatic_rename; bool active; std::vector<Pane> panes; };
     std::vector<SourceWindow> windows;
-    std::vector<std::string> window_ids;
     // One field per line: any of them may contain spaces or tabs.
     const auto lines_of = [&](std::vector<std::string> args) {
         std::vector<std::string> lines;
@@ -1143,34 +1500,38 @@ void adopt_session(const Paths& paths, std::string name) {
         }
         return lines;
     };
-    for (const auto& id : lines_of({"list-windows", "-t", session, "-F", "#{window_id}"})) window_ids.push_back(id);
+    const bool names_kept = trim(server({"show-options", "-gwv", "automatic-rename"}).output) == "off";
     std::size_t pane_count = 0;
-    for (const auto& id : window_ids) {
-        const auto fields = lines_of({"display-message", "-p", "-t", session + ":" + id,
-            "#{window_index}\n#{window_active}\n:#{window_flags}\n#{window_layout}\n:#{window_name}"});
-        if (fields.size() != 5) throw std::runtime_error("Cannot read a window of this tmux session.");
-        SourceWindow window{fields[0], fields[4].substr(1), fields[2], fields[3], "", fields[1] == "1", {}};
-        window.automatic_rename = trim(server({"show-options", "-wqv", "-t", id, "automatic-rename"}).output);
-        for (const auto& pane_id : lines_of({"list-panes", "-t", id, "-F", "#{pane_id}"})) {
+    // By number, as the same window can be in a session twice.
+    for (const auto& index : lines_of({"list-windows", "-t", session, "-F", "#{window_index}"})) {
+        const auto target = session + ":" + index;
+        const auto fields = lines_of({"display-message", "-p", "-t", target,
+            "#{window_active}\n:#{window_flags}\n#{window_layout}\n:#{window_name}"});
+        if (fields.size() != 4) throw std::runtime_error("Cannot read a window of this tmux session.");
+        SourceWindow window{index, fields[3].substr(1), fields[1], fields[2], "", fields[0] == "1", {}};
+        window.automatic_rename = trim(server({"show-options", "-wqv", "-t", target, "automatic-rename"}).output);
+        if (window.automatic_rename.empty() && names_kept) window.automatic_rename = "off";
+        for (const auto& pane_id : lines_of({"list-panes", "-t", target, "-F", "#{pane_id}"})) {
             const auto values = lines_of({"display-message", "-p", "-t", pane_id,
                 "#{pane_active}\n#{alternate_on}\n#{history_size}\n#{pane_pid}\n:#{pane_current_command}\n:#{pane_title}\n:#{pane_current_path}"});
-            if (values.size() != 7) throw std::runtime_error("Cannot read a pane of this tmux session.");
-            Pane pane{pane_id, values[5].substr(1), values[6].substr(1), values[4].substr(1), "", values[0] == "1", values[1] == "1", values[2] != "0"};
-            if (!fs::is_directory(pane.directory, error)) pane.directory = root.string();
-            // The pane this was typed in is running mtxsave, not something to bring back.
-            if (own_pane && pane_id == own_pane) pane.command = "bash";
-            else pane.full_command = trim(run({"bash", (plugin / "save_command_strategies/ps.sh").string(), values[3]}, OutputCapture::complete).output);
-            if (const auto end = pane.full_command.find('\n'); end != std::string::npos) pane.full_command.resize(end);
-            std::replace(pane.full_command.begin(), pane.full_command.end(), '\t', ' ');
+            if (values.size() < 7) throw std::runtime_error("Cannot read a pane of this tmux session.");
+            Pane pane{pane_id, values[5].substr(1), values[6].substr(1), values[4].substr(1), foreground_command(values[3]).value_or(""),
+                      values[0] == "1", values[1] == "1", values[2] != "0"};
+            pane.directory = existing_directory(pane.directory);
+            if (values.size() > 7 || !fs::is_directory(pane.directory, error)) pane.directory = root.string();  // Has a newline or tab in it.
             window.panes.push_back(std::move(pane));
             ++pane_count;
         }
         windows.push_back(std::move(window));
     }
 
+    const auto already_running = "A tmux server for '" + name + "' is running. Stop it with: mtxsave stop " + name;
+    // Check before locking, which creates the state folder.
+    if (running(name)) throw std::runtime_error(already_running);
+    const TerminationSignalsHeld signals_held;  // Ctrl-C waits, instead of leaving half a project.
     ProjectLock lock(paths, name);
     if (fs::exists(paths.project(name))) throw std::runtime_error("Project already exists: " + name);
-    if (running(name)) throw std::runtime_error("A tmux server for '" + name + "' is running. Stop it with: mtxsave stop " + name);
+    if (running(name)) throw std::runtime_error(already_running);
     for (const auto& entry : fs::directory_iterator(paths.project_state(name)))
         if (entry.path().filename() != "lock")
             throw std::runtime_error("Saved state from a deleted project named '" + name + "' still exists. Remove it with: mtxsave delete " + name);
@@ -1207,9 +1568,15 @@ void adopt_session(const Paths& paths, std::string name) {
                 snapshot << "pane\t" << name << '\t' << window.index << '\t' << window.active << '\t' << window.flags << '\t' << number << '\t'
                          << (pane.title.empty() ? name : pane.title) << "\t:" << pane.directory << '\t' << pane.active << '\t' << pane.command
                          << "\t:" << pane.full_command << '\n';
-                configuration << "pane =" << (pane.full_command.empty() ? "" : " " + pane.full_command) << '\n';
+                // Panes start in the project's root.
+                auto command = pane.full_command;
+                if (pane.directory != root.string()) {
+                    const auto relative = pane.directory.starts_with(root.string() + "/") ? pane.directory.substr(root.string().size() + 1) : pane.directory;
+                    command = "cd " + quote_if_needed(relative.starts_with("-") ? "./" + relative : relative) + (command.empty() ? "" : " && " + command);
+                }
+                configuration << "pane =" << (command.empty() ? "" : " " + command) << '\n';
                 if (const auto text = captured_text(server, pane.id, pane.full_screen, pane.history); !text.empty())
-                    std::ofstream(output / (name + ":" + position)) << text;
+                    write_output(output, name + ":" + position, text);
                 ++number;
             }
         }
@@ -1217,6 +1584,7 @@ void adopt_session(const Paths& paths, std::string name) {
         const auto file = paths.snapshots(name) / "tmux_resurrect_adopted.txt";
         write_atomic(file, snapshot.str());
         point_last_at(paths.snapshots(name) / "last", file.filename());
+        write_output(output, output_snapshot, file.filename().string() + "\n");
         (void)saved_panes(paths.snapshots(name) / "last", true);
         write_atomic(paths.project(name), project_template(root, configuration.str()));
         (void)read_project(paths, name);
@@ -1301,6 +1669,21 @@ std::string time_ago(const fs::path& file) {
     if (minutes < 24 * 60) return std::to_string(minutes / 60) + "h ago";
     return std::to_string(minutes / (24 * 60)) + "d ago";
 }
+// Whether something answers on a project's tmux socket. Unlike running(), this
+// doesn't start a process, so that it can be asked often.
+bool has_server(const std::string& name) {
+    const char* folder = std::getenv("TMUX_TMPDIR");
+    const auto path = std::string(folder && *folder ? folder : "/tmp") + "/tmux-" + std::to_string(::getuid()) + "/mtxsave-" + name;
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (path.size() >= sizeof address.sun_path) return false;
+    path.copy(address.sun_path, path.size());
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    const bool answers = ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0;
+    ::close(fd);
+    return answers;
+}
 PickerItem picker_item(const Paths& paths, const std::string& name) {
     if (running(name)) {
         if (const auto rang = ringing_windows(name); !rang.empty()) return {name, describe(rang), PickerItem::Kind::alert};
@@ -1344,15 +1727,15 @@ PickerPreview stopped_preview(const Paths& paths, const std::string& name) {
         const auto project = read_project(paths, name);
         std::vector<std::pair<std::string, std::string>> windows;  // Name and programs.
         if (saved) {
-            std::map<std::string, std::string> programs;  // By window number.
+            std::map<std::string, std::string> programs;  // By session and window number.
             std::istringstream input(read_file(last));
             for (std::string line; std::getline(input, line);) {
                 const auto fields = split_tabs(line);
                 if (fields.front() == "pane" && fields.size() >= 11) {
-                    auto& list = programs[fields[2]];
+                    auto& list = programs[fields[1] + "\t" + fields[2]];
                     list += (list.empty() ? "" : ", ") + (fields[10].size() > 1 ? fields[10].substr(1) : fields[9]);
                 } else if (fields.front() == "window" && fields.size() >= 4)
-                    windows.emplace_back(fields[3].substr(fields[3].starts_with(":") ? 1 : 0), programs[fields[2]]);
+                    windows.emplace_back(fields[3].substr(fields[3].starts_with(":") ? 1 : 0), programs[fields[1] + "\t" + fields[2]]);
             }
         } else {
             for (const auto& window : project.windows) {
@@ -1364,10 +1747,10 @@ PickerPreview stopped_preview(const Paths& paths, const std::string& name) {
         auto root = project.root.string();
         if (const std::string home = std::getenv("HOME"); root == home || root.starts_with(home + "/")) root.replace(0, home.size(), "~");
         preview.text = root + "\n\n";
-        std::size_t width = 0;
-        for (const auto& window : windows) width = std::max(width, window.first.size());
+        int width = 0;
+        for (const auto& window : windows) width = std::max(width, display_width(window.first));
         for (const auto& [window, programs] : windows)
-            preview.text += "\033[1m" + window + "\033[0m" + std::string(width - window.size() + 2, ' ') + programs + "\n";
+            preview.text += "\033[1m" + window + "\033[0m" + std::string(static_cast<std::size_t>(width - display_width(window) + 2), ' ') + programs + "\n";
     } catch (const std::exception& error) {
         std::string message = error.what();
         const auto folder = (paths.config / "projects").string() + "/";  // Leaves room for the reason.
@@ -1384,24 +1767,26 @@ void run_picker(const Paths& paths, const std::string& client) {
         [&](std::vector<PickerItem>& items) {
             // Keeps the order, so a project doesn't move just as its key is pressed.
             for (auto& item : items)
-                if (item.kind != PickerItem::Kind::stopped) item = picker_item(paths, item.name);
+                if (item.kind != PickerItem::Kind::stopped || has_server(item.name)) item = picker_item(paths, item.name);
         },
         [&](const PickerItem& item) {
             return item.kind == PickerItem::Kind::stopped ? stopped_preview(paths, item.name) : running_preview(item.name);
         }};
-    for (;;) {
+    const auto load = [&] {
         std::vector<PickerItem> items;
         for (const auto& name : configured_projects(paths, false))
             if (name != *current) items.push_back(picker_item(paths, name));
         std::stable_sort(items.begin(), items.end(), [](const PickerItem& a, const PickerItem& b) { return a.kind < b.kind; });
-        const auto choice = pick_project(std::move(items), source);
+        return items;
+    };
+    for (;;) {
+        const auto choice = pick_project(load, source);
         if (choice.action == PickerChoice::Action::close) return;
         if (choice.action == PickerChoice::Action::create) { new_project(paths, client, choice.name); return; }
         try { switch_project(paths, *current, choice.name, false, client); return; }
         catch (const std::exception& error) {
             std::cerr << "mtxsave: " << error.what() << "\nPress Enter to go back to the menu." << std::flush;
-            std::string ignored;
-            if (!std::getline(std::cin, ignored)) return;
+            if (!wait_for_enter()) return;
         }
     }
 }
@@ -1675,7 +2060,7 @@ int main_impl(int argc, char** argv) {
             else if (arg == "--return-to" && command == "open" && i + 1 < argc) return_to = argv[++i];
             // Internal: for the key binding, which runs outside any pane.
             else if (arg == "--client" && command == "open" && i + 1 < argc) client = argv[++i];
-            else if (arg == "-" && command == "open" && !name) name = previous_project(paths);
+            else if (arg == "-" && command == "open" && !name) name = "-";
             else if (arg == "--quiet" && command == "save") quiet = true;
             else if (arg == "--all" && (command == "save" || command == "stop")) all = true;
             else if (arg.starts_with("-")) throw std::runtime_error("Unknown option: " + arg);
@@ -1689,14 +2074,14 @@ int main_impl(int argc, char** argv) {
             return stop_all_projects(paths);
         }
         if (!name) name = current_project(paths);
+        if (*name == "-") name = previous_project(paths, client);
         validate_name(*name);
         if (command == "open") {
             try { open_project(paths, *name, no_attach, fresh, client, return_to.value_or("")); }
             catch (const std::exception& error) {
                 if (!return_to || !is_valid_name(*return_to) || !running(*return_to)) throw;
                 std::cerr << "mtxsave: " << error.what() << "\nPress Enter to go back to " << *return_to << "." << std::flush;
-                std::string ignored;
-                std::getline(std::cin, ignored);
+                (void)wait_for_enter();
                 attach(*return_to);
             }
         }

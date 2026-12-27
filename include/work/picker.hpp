@@ -26,6 +26,9 @@ struct PickerChoice {
     std::string name;  // The project to open, or a name typed for a new one.
 };
 // Fills the terminal with a searchable list of projects and a live preview of
-// the selected one, until the user chooses or closes it.
-PickerChoice pick_project(std::vector<PickerItem> items, const PickerSource& source);
+// the selected one, until the user chooses or closes it. Keys pressed while the
+// items load aren't lost.
+PickerChoice pick_project(const std::function<std::vector<PickerItem>()>& load, const PickerSource& source);
+// How many columns text takes up in a terminal, without its colors.
+int display_width(const std::string& text);
 }

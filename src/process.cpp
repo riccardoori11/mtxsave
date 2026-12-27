@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <map>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdexcept>
@@ -42,9 +43,13 @@ public:
     posix_spawn_file_actions_t actions{};
 };
 
-int wait_for(pid_t pid) {
+// With WNOHANG, nothing if it is still running.
+std::optional<int> wait_for(pid_t pid, int options = 0) {
     int status{};
-    while (::waitpid(pid, &status, 0) < 0) {
+    for (;;) {
+        const auto done = ::waitpid(pid, &status, options);
+        if (done > 0) break;
+        if (done == 0) return std::nullopt;
         if (errno != EINTR) throw std::runtime_error("waitpid: " + std::string(std::strerror(errno)));
     }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
@@ -109,10 +114,21 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
     writer.close();
 
     ProcessResult result;
+    std::optional<int> exit_code;
     try {
         if (captured) {
             char buffer[4096];
             for (;;) {
+                // Something left in the background can keep the pipe open. Once the
+                // process itself has ended, only what it has written already counts.
+                pollfd input{reader.get(), POLLIN, 0};
+                const int ready = ::poll(&input, 1, exit_code ? 0 : 100);
+                if (ready == 0) {
+                    if (exit_code) break;
+                    exit_code = wait_for(pid, WNOHANG);
+                    continue;
+                }
+                if (ready < 0 && errno == EINTR) continue;
                 const ssize_t count = ::read(reader.get(), buffer, sizeof buffer);
                 if (count == 0) break;
                 if (count < 0) {
@@ -128,11 +144,11 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture,
         }
     } catch (...) {
         reader.close();
-        (void)wait_for(pid);
+        if (!exit_code) (void)wait_for(pid);
         throw;
     }
     reader.close();
-    result.exit_code = wait_for(pid);
+    result.exit_code = exit_code ? *exit_code : wait_for(pid).value_or(1);
     return result;
 }
 

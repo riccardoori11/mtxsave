@@ -40,7 +40,8 @@ stays as it is, because programs can't move from one tmux server to another:
 close your editors there, detach, and run `mtxsave open NAME`.
 
 Editors are reopened. The commands that were running are also written to the
-project's configuration, for `mtxsave open NAME --fresh`.
+project's configuration, for `mtxsave open NAME --fresh`. Check that file before
+sharing it, as commands can contain passwords.
 
 ## Project configuration
 
@@ -80,7 +81,7 @@ it, run `mtxsave stop NAME`, then `mtxsave open NAME --fresh`.
 
 `on_start` runs before the panes are created, whenever the project wasn't running
 yet. `on_stop` runs after `mtxsave stop` or `mtxsave kill`, but not when the
-computer shuts down.
+computer shuts down. Neither can use mtxsave on the project itself.
 
 Shared tmux settings, such as key bindings, go in `~/.config/mtxsave/tmux.conf`.
 
@@ -135,11 +136,13 @@ Projects are saved when you detach or switch, press `prefix C-s`, or run
 `mtxsave save`. Each save is checked, and a failed one keeps the previous
 snapshot.
 
-Saves include the last 5,000 lines of each pane, so a restored project shows
-what was there, above a line with the date. This text is in
+Saves include the text of each pane, so a restored project shows what was there,
+above a line with the date. That is as much as tmux keeps (`history-limit`, 2,000
+lines by default), up to 5,000 lines. This text is in
 `~/.local/state/mtxsave`, in files only you can read. If a project prints
 secrets, set `terminal_output = false` in its configuration; the next save
-deletes what was stored.
+deletes what was stored. Text isn't kept for tmux sessions with `/` or `'` in
+their name.
 
 To also save every five minutes and at logout, enable the bundled systemd units:
 
