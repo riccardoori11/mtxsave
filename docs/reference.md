@@ -1,0 +1,134 @@
+# mtxsave reference
+
+- [Commands](#commands)
+- [Project configuration](#project-configuration)
+- [Project menu](#project-menu)
+- [Alerts](#alerts)
+- [Saving](#saving)
+- [Shell completion](#shell-completion)
+- [Files and environment](#files-and-environment)
+- [Requirements](#requirements)
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `mtxsave` | Open the most recent project |
+| `mtxsave open [NAME] [--fresh] [--no-attach]` | Reconnect if running, else restore the last snapshot, else build from the configuration |
+| `mtxsave menu` | Pick a project to switch to, from inside one |
+| `mtxsave new` | Create a project step by step, then open it |
+| `mtxsave init NAME [--root DIR]` | Create a project in the current directory, or in `DIR` |
+| `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
+| `mtxsave kill [NAME]` | Stop a project without saving |
+| `mtxsave rename OLD NEW` | Rename a stopped project |
+| `mtxsave delete NAME` | Delete a stopped project and its snapshots |
+| `mtxsave list` | Show each project as `running`, `saved`, or `configured` |
+| `mtxsave config NAME` | Print the path of a project's configuration |
+
+`--fresh` builds from the configuration instead of the snapshot, if the project
+isn't running. `--no-attach` starts it in the background. Without `NAME`,
+commands use the project you're in, or else the most recent one.
+
+## Project configuration
+
+Each project is a file in `~/.config/mtxsave/projects/NAME.conf`:
+
+```ini
+# Required. Every pane starts here.
+root = ~/code/myapp
+# Restore Vim/Neovim from Session.vim (default: true).
+editor_sessions = true
+# Extra programs to restart on restore.
+resurrect_processes = htop
+
+[window code]
+# Each pane line is one pane.
+pane = nvim
+
+[window server]
+# main-vertical (default), main-horizontal, even-vertical, even-horizontal, tiled
+layout = even-horizontal
+pane = npm run dev
+pane = npm test -- --watch
+
+[window shell]
+# Blank: just a shell.
+pane =
+```
+
+Values are literal, so don't quote them, and comments go on their own lines.
+The configuration is only used to create a workspace. To rebuild after changing
+it, run `mtxsave kill NAME`, then `mtxsave open NAME --fresh`.
+
+Shared tmux settings, such as key bindings, go in `~/.config/mtxsave/tmux.conf`.
+
+## Project menu
+
+`prefix C-p` opens it. To use another key, add this to
+`~/.config/mtxsave/tmux.conf`:
+
+```tmux
+bind g run-shell -b 'mtxsave menu 2>&1'
+```
+
+mtxsave leaves `prefix C-p` alone if you bind it yourself.
+
+## Alerts
+
+When a program rings the terminal bell in a project you aren't looking at, your
+status line shows `● NAME`, and the project moves to the top of the menu. Opening
+it takes you to the window that rang. Visiting that window clears the alert.
+
+To be told when a long command ends, ring the bell after it:
+
+```sh
+make test; printf '\a'
+```
+
+For Claude Code, set `"preferredNotifChannel": "terminal_bell"` in
+`~/.claude/settings.json`.
+
+In `~/.config/mtxsave/tmux.conf` you can move alerts, which normally go at the
+start of `status-right`, by placing `#{@mtxsave_alerts}` in `status-right`
+yourself, or turn them off with `set -g bell-action none`.
+
+## Saving
+
+Projects are saved when you detach or switch, press `prefix C-s`, or run
+`mtxsave save`. Each save is checked, and a failed one keeps the previous
+snapshot.
+
+To also save every five minutes and at logout, enable the bundled systemd units:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp ~/.local/share/mtxsave/systemd/* ~/.config/systemd/user/   # or contrib/systemd/*
+systemctl --user daemon-reload
+systemctl --user enable --now mtxsave-autosave.timer mtxsave-save-on-shutdown.service
+```
+
+## Shell completion
+
+Bash, zsh, and fish completion are installed with mtxsave. For zsh with the
+`~/.local` install, add this to `~/.zshrc` before `compinit`:
+
+```sh
+fpath=(~/.local/share/zsh/site-functions $fpath)
+```
+
+## Files and environment
+
+| | |
+| --- | --- |
+| `~/.config/mtxsave/` | Projects and the shared `tmux.conf` (`MTXSAVE_CONFIG_HOME` overrides) |
+| `~/.local/state/mtxsave/` | Snapshots (`MTXSAVE_STATE_HOME` overrides; no whitespace) |
+| `MTXSAVE_RESURRECT_DIR` | Use your own tmux-resurrect checkout instead of the bundled one |
+
+Upgrading from 0.2 or earlier, when the tool was called `work`, moves your
+projects automatically the first time you run mtxsave.
+
+## Requirements
+
+- The release binaries need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35).
+- The project menu and alerts need tmux 3.0, and creating a project from the menu needs 3.2.
+- Building from source needs a C++20 compiler. Use `make install PREFIX=/usr/local` for another location. CMake also works.
