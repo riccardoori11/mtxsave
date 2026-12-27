@@ -20,6 +20,10 @@ enum class OutputCapture { inherit, diagnostic, complete };
 // With a timeout, which needs captured output, a process that takes longer is killed.
 ProcessResult run(const std::vector<std::string>& args, OutputCapture capture = OutputCapture::diagnostic,
                   const Environment& environment = {}, std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+// Runs several commands at the same time, with complete capture. Results are in the same
+// order. The timeout is for each of them.
+std::vector<ProcessResult> run_all(const std::vector<std::vector<std::string>>& commands, const Environment& environment = {},
+                                   std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 std::optional<std::string> executable(const std::string& name);
 std::string shell_quote(const std::string& value);
 std::string tmux_quote(const std::string& value);
