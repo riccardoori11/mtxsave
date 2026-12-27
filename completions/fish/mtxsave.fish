@@ -29,7 +29,7 @@ function __mtxsave_wants_project
     return 0
 end
 
-set -l commands open menu save stop kill new init adopt branch rename delete list config help
+set -l commands open menu save stop kill new init adopt branch history rename delete list config help
 
 complete -c mtxsave -f
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -l help -d 'Show help'
@@ -43,6 +43,7 @@ complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a new -d 'Cr
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a init -d 'Create a project configuration'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a adopt -d 'Create a project from this tmux session'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a branch -d 'Open a git branch in a workspace of its own'
+complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a history -d 'List the earlier saves of a project'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a rename -d 'Rename a stopped project'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a delete -d 'Delete a project configuration'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a list -d 'List projects and their state'
@@ -51,11 +52,13 @@ complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a help -d 'S
 
 complete -c mtxsave -n '__fish_seen_subcommand_from open' -l no-attach -d 'Start or restore without attaching'
 complete -c mtxsave -n '__fish_seen_subcommand_from open' -l fresh -d 'Build from the configuration'
+complete -c mtxsave -n '__fish_seen_subcommand_from open' -l at -x -d 'Go back to an earlier save'
+complete -c mtxsave -n '__fish_seen_subcommand_from history' -l all -d 'Include the oldest ones'
 complete -c mtxsave -n '__fish_seen_subcommand_from save' -l quiet -d 'Print nothing on success'
 complete -c mtxsave -n '__fish_seen_subcommand_from save; and __mtxsave_wants_project' -l all -d 'Save every running project'
 complete -c mtxsave -n '__fish_seen_subcommand_from stop; and __mtxsave_wants_project' -l all -d 'Stop every running project'
 
-complete -c mtxsave -n '__fish_seen_subcommand_from open save stop kill rename delete config; and __mtxsave_wants_project' \
+complete -c mtxsave -n '__fish_seen_subcommand_from open save stop kill history rename delete config; and __mtxsave_wants_project' \
     -a '(__mtxsave_project_names)' -d Project
 
 # mtxsave init NAME --root DIRECTORY

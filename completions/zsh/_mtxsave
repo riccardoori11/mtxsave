@@ -37,6 +37,7 @@ _mtxsave() {
         'init:create a project configuration'
         'adopt:create a project from this tmux session'
         'branch:open a git branch in a workspace of its own'
+        'history:list the earlier saves of a project'
         'rename:rename a stopped project'
         'delete:delete a project configuration'
         'list:list projects and their state'
@@ -61,6 +62,7 @@ _mtxsave() {
             _arguments \
                 '--no-attach[start or restore without attaching]' \
                 '--fresh[build from the configuration, ignoring the snapshot]' \
+                '--at[go back to an earlier save]:number in the history: ' \
                 '1::project:_mtxsave_projects'
             ;;
         save)
@@ -73,6 +75,9 @@ _mtxsave() {
             _arguments \
                 '(1)--all[stop every running project]' \
                 '(--all)1::project:_mtxsave_projects'
+            ;;
+        history)
+            _arguments '--all[include the oldest ones]' '1::project:_mtxsave_projects'
             ;;
         kill)
             _arguments '1::project:_mtxsave_projects'

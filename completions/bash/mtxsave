@@ -43,15 +43,16 @@ _mtxsave() {
         if [[ $cur == -* ]]; then
             _mtxsave_add_matches "$cur" --help --version
         else
-            _mtxsave_add_matches "$cur" open menu save stop kill new init adopt branch rename delete list config help
+            _mtxsave_add_matches "$cur" open menu save stop kill new init adopt branch history rename delete list config help
         fi
         return 0
     fi
 
     case "$command" in
-        open) options=(--no-attach --fresh) ;;
+        open) options=(--no-attach --fresh --at) ;;
         save) options=(--quiet --all) ;;
         stop) options=(--all) ;;
+        history) options=(--all) ;;
         kill) ;;
         delete|config|rename)
             # One existing project name; rename's second (new) name has no suggestions.
@@ -75,7 +76,7 @@ _mtxsave() {
         *) return 0 ;;
     esac
 
-    # open, save, stop and kill: one optional project name plus their options, in any order.
+    # open, save, stop, kill and history: one optional project name plus their options, in any order.
     for ((i = 2; i < COMP_CWORD; ++i)); do
         word=${COMP_WORDS[i]}
         [[ $word == -* ]] || have_name=1
@@ -85,8 +86,8 @@ _mtxsave() {
         for ((i = 2; i < COMP_CWORD; ++i)); do
             [[ ${COMP_WORDS[i]} == "$word" ]] && continue 2
         done
-        # --all replaces the project name, so it can't follow one.
-        [[ $word == --all ]] && (( have_name )) && continue
+        # --all replaces the project name, so it can't follow one, except in history.
+        [[ $word == --all && $command != history ]] && (( have_name )) && continue
         unused+=("$word")
     done
 

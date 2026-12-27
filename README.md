@@ -44,6 +44,7 @@ and press `prefix L` inside one to jump back to the project before it.
 | `mtxsave branch BRANCH` | Open a git branch in its own workspace |
 | `mtxsave list` | List projects |
 | `mtxsave save [NAME]` | Save now (`prefix C-s`) |
+| `mtxsave history [NAME]` | List earlier saves, to go back to one |
 | `mtxsave stop [NAME]` | Save, then shut it down |
 | `mtxsave rename OLD NEW` | Rename a stopped project |
 | `mtxsave delete NAME` | Delete a stopped project and its snapshots |

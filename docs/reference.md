@@ -21,6 +21,8 @@
 | `mtxsave adopt [NAME]` | Create a project from the ordinary tmux session you're in |
 | `mtxsave branch BRANCH [PROJECT]` | Open a git branch in a workspace of its own |
 | `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
+| `mtxsave history [NAME] [--all]` | List the earlier saves of a project |
+| `mtxsave open [NAME] --at NUMBER` | Go back to one of them |
 | `mtxsave open -` | Go back to the previous project |
 | `mtxsave stop [NAME \| --all]` | Save a project, then stop it; if saving fails, it keeps running |
 | `mtxsave kill [NAME]` | Stop a project without saving |
@@ -153,6 +155,26 @@ yourself, or turn them off with `set -g bell-action none`.
 Projects are saved when you detach or switch, press `prefix C-s`, or run
 `mtxsave save`. Each save is checked, and a failed one keeps the previous
 snapshot.
+
+### Going back to an earlier save
+
+Closed the wrong windows? `mtxsave history` lists how a project looked before:
+
+```
+* 14  2026-12-27 17:31  code, server
+  13  2026-12-27 15:02  code (3 panes), server, logs
+  12  2026-12-26 18:40  code (3 panes), server
+```
+
+`mtxsave open --at 13` goes back to the second one. If the project is running, it
+is saved and stopped first, so you can always return to where you were. `*` marks
+the save that opening the project restores.
+
+Only saves that differ from the previous one are listed. They are kept for 30
+days, or longer with `set -g @resurrect-delete-backup-after 90` in
+`~/.config/mtxsave/tmux.conf`. The text on screen is only kept for the last save.
+
+### Terminal output
 
 Saves include the text of each pane, so a restored project shows what was there,
 above a line with the date. That is as much as tmux keeps (`history-limit`, 2,000

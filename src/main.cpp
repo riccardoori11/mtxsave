@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <thread>
+#include <tuple>
 #include <vector>
 #include <unistd.h>
 
@@ -821,6 +822,30 @@ public:
 private:
     sigset_t previous_{};
 };
+// A snapshot without the numbers that tmux gives panes, which are part of the
+// layouts, along with a checksum. They change whenever a project is restored.
+std::string without_pane_ids(const std::string& snapshot) {
+    std::string result;
+    std::istringstream input(snapshot);
+    for (std::string line; std::getline(input, line);) {
+        auto fields = split_tabs(line);
+        if (fields[0] == "window" && fields.size() >= 7) {
+            // CHECKSUM,80x24,0,0,ID or, with panes in it, CHECKSUM,80x24,0,0{40x24,0,0,ID,...}
+            const auto layout = fields[6];
+            fields[6].clear();
+            int commas = 0;  // Since the last size.
+            for (auto i = std::min(layout.find(','), layout.size()); i < layout.size(); ++i) {
+                if (layout[i] == 'x') commas = 0;
+                if (layout[i] == ',' && ++commas == 3)
+                    i = std::min(layout.find_first_not_of("0123456789", i + 1), layout.size());
+                if (i < layout.size()) fields[6] += layout[i];
+            }
+        }
+        for (const auto& field : fields) result += field + '\t';
+        result += '\n';
+    }
+    return result;
+}
 void save_project(const Paths& paths, const std::string& name, bool quiet, bool stopping = false) {
     validate_name(name);
     require_executable("tmux");
@@ -916,7 +941,7 @@ void save_project(const Paths& paths, const std::string& name, bool quiet, bool 
         // parsing shifts the fields, so its output never matches the normalized
         // file and every save was kept. Drop the duplicate here instead.
         if (previous_link && fs::is_symlink(last) && fs::read_symlink(last) != previous_target &&
-            fs::is_regular_file(previous_path) && read_file(last) == previous_content) {
+            fs::is_regular_file(previous_path) && without_pane_ids(read_file(last)) == without_pane_ids(previous_content)) {
             const auto duplicate = fs::canonical(last);
             point_last_at(last, previous_target);
             fs::remove(duplicate);
@@ -1063,6 +1088,85 @@ void delete_project(const Paths& paths, const std::string& name, bool with_workt
         std::cout << "Its files are still in " << branch->worktree << "\nTo remove them too: git -C " << shell_quote(branch->worktree)
                   << " worktree remove " << shell_quote(branch->worktree) << "\n";
 }
+// Every save that differs from the one before is kept, for as long as the plugin
+// keeps them: at least five, and all from the last 30 days.
+struct Save { fs::path file; std::string time; bool current; };  // time: YYYY-MM-DD HH:MM:SS
+std::vector<Save> saves_of(const Paths& paths, const std::string& name) {
+    const auto folder = paths.snapshots(name);
+    std::error_code error;
+    const auto current = fs::canonical(folder / "last", error);
+    std::vector<Save> saves;
+    for (const auto& entry : fs::directory_iterator(folder, error)) {
+        const auto file = entry.path().filename().string();
+        const std::string prefix = "tmux_resurrect_";
+        if (!entry.is_regular_file() || !file.starts_with(prefix) || !file.ends_with(".txt")) continue;
+        auto time = file.substr(prefix.size());  // YYYYMMDDTHHMMSS.txt
+        const bool dated = time.size() == 19 && time[8] == 'T' && time.find_first_not_of("0123456789T.tx") == std::string::npos;
+        if (dated)
+            time = time.substr(0, 4) + "-" + time.substr(4, 2) + "-" + time.substr(6, 2) + " " +
+                   time.substr(9, 2) + ":" + time.substr(11, 2) + ":" + time.substr(13, 2);
+        else {
+            struct stat status{};
+            std::tm local{};
+            char text[32]{};
+            if (::stat(entry.path().c_str(), &status) == 0 && ::localtime_r(&status.st_mtime, &local))
+                std::strftime(text, sizeof text, "%Y-%m-%d %H:%M:%S", &local);
+            time = text;
+        }
+        saves.push_back({entry.path(), time, fs::canonical(entry.path(), error) == current});
+    }
+    std::sort(saves.begin(), saves.end(), [](const Save& a, const Save& b) { return std::tie(a.time, a.file) < std::tie(b.time, b.file); });
+    return saves;
+}
+void show_history(const Paths& paths, const std::string& name, bool all) {
+    (void)existing_project_file(paths, name);
+    const auto saves = saves_of(paths, name);
+    if (saves.empty()) { std::cout << name << " hasn't been saved yet.\n"; return; }
+    constexpr std::size_t shown = 20;
+    const auto digits = std::to_string(saves.size()).size();
+    for (std::size_t i = saves.size(); i-- > 0;) {
+        if (!all && saves.size() - i > shown) {
+            std::cout << "and " << i + 1 << " older. To see them: mtxsave history " << name << " --all\n";
+            break;
+        }
+        std::map<std::string, int> panes;
+        std::vector<std::pair<std::string, std::string>> windows;  // Key and name.
+        std::istringstream input(read_file(saves[i].file));
+        for (std::string line; std::getline(input, line);) {
+            const auto fields = split_tabs(line);
+            if (fields.size() < 4) continue;
+            const auto key = fields[1] + "\t" + fields[2];
+            if (fields[0] == "pane") ++panes[key];
+            else if (fields[0] == "window") windows.emplace_back(key, fields[3].substr(fields[3].starts_with(":") ? 1 : 0));
+        }
+        const auto number = std::to_string(i + 1);
+        std::cout << (saves[i].current ? "* " : "  ") << std::string(digits - number.size(), ' ') << number << "  " << saves[i].time.substr(0, 16) << "  ";
+        for (std::size_t n = 0; n < windows.size(); ++n)
+            std::cout << (n ? ", " : "") << windows[n].second << (panes[windows[n].first] > 1 ? " (" + std::to_string(panes[windows[n].first]) + " panes)" : "");
+        std::cout << "\n";
+    }
+    std::cout << "\nTo go back to one: mtxsave open " << name << " --at NUMBER\n";
+}
+// Makes an earlier save the one that opening the project restores. `at` is its
+// number in the history, or the name of its file.
+fs::path find_save(const Paths& paths, const std::string& name, const std::string& at) {
+    (void)existing_project_file(paths, name);
+    const auto saves = saves_of(paths, name);
+    for (std::size_t i = 0; i < saves.size(); ++i)
+        if (at == std::to_string(i + 1) || at == saves[i].file.filename().string()) {
+            (void)saved_panes(saves[i].file, true);
+            return saves[i].file;
+        }
+    throw std::runtime_error("There is no save " + at + " of " + name + ". To see them: mtxsave history " + name);
+}
+void go_back_to(const Paths& paths, const std::string& name, const fs::path& save) {
+    if (running(name)) stop_project(paths, name);  // Saves it, so that nothing is lost.
+    ProjectLock lock(paths, name);
+    if (running(name)) throw std::runtime_error("'" + name + "' was opened in the meantime. Try again.");
+    if (!fs::is_regular_file(save)) throw std::runtime_error("That save was deleted, as it was too old.");
+    fs::last_write_time(save, fs::file_time_type::clock::now());  // Keeps it from being deleted as an old one.
+    point_last_at(paths.snapshots(name) / "last", save.filename());
+}
 // The tmux session is named after the project when it is created. Rename it
 // in the snapshot the next open restores, so tmux shows the new name. Sessions
 // the user renamed themselves are left alone.
@@ -1126,6 +1230,11 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
         for (const auto& entry : entries) {
             fs::rename(old_state / entry, new_state / entry);
             moved.push_back(entry);
+        }
+        for (const auto& save : saves_of(paths, new_name)) {
+            const auto time = fs::last_write_time(save.file);  // Decides when old saves are deleted.
+            rename_snapshot_session(save.file, old_name, new_name);
+            fs::last_write_time(save.file, time);
         }
         rename_snapshot_session(paths.snapshots(new_name) / "last", old_name, new_name);
         if (const auto output = output_directory(paths, new_name); fs::is_directory(output)) {
@@ -1996,6 +2105,8 @@ void help() {
         "  mtxsave save [NAME] [--quiet]         Save a running project\n"
         "  mtxsave save --all [--quiet]          Save every running project\n"
         "  mtxsave open -                        Go back to the previous project (prefix L)\n"
+        "  mtxsave history [NAME] [--all]        List the earlier saves of a project\n"
+        "  mtxsave open [NAME] --at NUMBER       Go back to one of them\n"
         "  mtxsave stop [NAME | --all]           Save a project, then stop it\n"
         "  mtxsave kill [NAME]                   Stop a project server without saving\n"
         "  mtxsave rename OLD NEW                Rename a stopped project\n"
@@ -2140,6 +2251,20 @@ int main_impl(int argc, char** argv) {
         open_project(paths, branch_workspace(paths, argc == 4 ? argv[3] : current_project(paths), argv[2]), false, false);
         return 0;
     }
+    if (command == "history") {
+        std::optional<std::string> name;
+        bool all = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg(argv[i]);
+            if (arg == "--all") all = true;
+            else if (!name && !arg.starts_with("-")) name = arg;
+            else throw std::runtime_error("Usage: mtxsave history [NAME] [--all]");
+        }
+        if (!name) name = current_project(paths);
+        validate_name(*name);
+        show_history(paths, *name, all);
+        return 0;
+    }
     if (command == "adopt") {
         if (argc > 3 || (argc == 3 && argv[2][0] == '-')) throw std::runtime_error("Usage: mtxsave adopt [NAME]");
         adopt_session(paths, argc == 3 ? argv[2] : "");
@@ -2159,12 +2284,13 @@ int main_impl(int argc, char** argv) {
     }
     if (command == "open" || command == "save" || command == "stop" || command == "kill") {
         std::optional<std::string> name, return_to;
-        std::string client;
+        std::string client, at;
         bool no_attach = false, fresh = false, quiet = false, all = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--no-attach" && command == "open") no_attach = true;
             else if (arg == "--fresh" && command == "open") fresh = true;
+            else if (arg == "--at" && command == "open" && i + 1 < argc) at = argv[++i];
             // Internal: the project to go back to when switching fails.
             else if (arg == "--return-to" && command == "open" && i + 1 < argc) return_to = argv[++i];
             // Internal: for the key binding, which runs outside any pane.
@@ -2185,9 +2311,21 @@ int main_impl(int argc, char** argv) {
         if (!name) name = current_project(paths);
         if (*name == "-") name = previous_project(paths, client);
         // PROJECT@BRANCH, or @BRANCH for the current project.
-        if (const auto at = name->find('@'); at != std::string::npos && command == "open")
-            name = branch_workspace(paths, at == 0 ? current_project(paths) : name->substr(0, at), name->substr(at + 1));
+        if (const auto sign = name->find('@'); sign != std::string::npos && command == "open")
+            name = branch_workspace(paths, sign == 0 ? current_project(paths) : name->substr(0, sign), name->substr(sign + 1));
         validate_name(*name);
+        if (!at.empty()) {
+            if (fresh) throw std::runtime_error("Use either --at or --fresh, not both.");
+            const auto save = find_save(paths, *name, at);
+            // Stopping the project this runs in would end this too, so its terminal does the rest.
+            if (enclosing_project() == *name) {
+                if (no_attach) throw std::runtime_error("Run this without --no-attach, or from outside " + *name + ".");
+                check(run({"tmux", "detach-client", "-E", "exec " + own_command() + " open " + *name + " --at " + shell_quote(save.filename().string())}),
+                      "Cannot leave " + *name);
+                return 0;
+            }
+            go_back_to(paths, *name, save);
+        }
         if (command == "open") {
             try { open_project(paths, *name, no_attach, fresh, client, return_to.value_or("")); }
             catch (const std::exception& error) {
