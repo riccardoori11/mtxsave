@@ -37,8 +37,6 @@ mtxsave open myapp
 Detach with `prefix d` to save. Run `mtxsave` to return to your last project,
 and press `prefix L` inside one to jump back to the project before it.
 
-<a href="docs/switching.mp4"><img src="docs/switching.gif" alt="Demo: switching between projects with the project menu" width="800"></a>
-
 | Command | |
 | --- | --- |
 | `mtxsave open [NAME]` | Open a project, or switch to it |
