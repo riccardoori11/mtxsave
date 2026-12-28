@@ -254,6 +254,11 @@ fpath=(~/.local/share/zsh/site-functions $fpath)
 | `~/.local/state/mtxsave/` | Snapshots (`MTXSAVE_STATE_HOME` overrides; no whitespace) |
 | `MTXSAVE_RESURRECT_DIR` | Use your own tmux-resurrect checkout instead of the bundled one |
 
+`mtxsave update` installs the newest release over the one you have, and gives
+running projects its new keys and settings. It works from inside a project, and
+closes nothing. It needs `curl`, and an install you can write to, such as
+`~/.local`. Versions before 0.15.0 don't have it: run the install command once.
+
 Upgrading from 0.2 or earlier, when the tool was called `work`, moves your
 projects automatically the first time you run mtxsave.
 

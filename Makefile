@@ -10,6 +10,7 @@ all: build/mtxsave
 
 test: build/mtxsave
 	python3 tests/test_recover.py
+	python3 tests/test_update.py
 
 build/mtxsave: $(OBJECTS) build/flags/LDFLAGS
 	$(CXX) $(CXXFLAGS) $(OBJECTS) $(LDFLAGS) -o $@

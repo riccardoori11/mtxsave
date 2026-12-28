@@ -10,8 +10,10 @@ target_compile_features(mtxsave PRIVATE cxx_std_20)
 target_compile_options(mtxsave PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 include(CTest)
 if(BUILD_TESTING)
-  add_test(NAME recover COMMAND ${CMAKE_COMMAND} -E env MTXSAVE_BINARY=$<TARGET_FILE:mtxsave>
-           python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_recover.py)
+  foreach(name recover update)
+    add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -E env MTXSAVE_BINARY=$<TARGET_FILE:mtxsave>
+             python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${name}.py)
+  endforeach()
 endif()
 include(GNUInstallDirs)
 install(TARGETS mtxsave RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

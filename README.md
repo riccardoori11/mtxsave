@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/e990d653-bae2-4457-a3f4-1986a9eab272
 
 ## Install
 
-Needs Linux, `tmux`, and `bash`. Run it again to upgrade.
+Needs Linux, `tmux`, and `bash`. To upgrade later, run `mtxsave update`.
 
 ```sh
 curl -fsSL https://github.com/riccardoori11/mtxsave/releases/latest/download/mtxsave-linux-$(uname -m).tar.gz | tar -xz -C ~/.local
@@ -55,6 +55,7 @@ and press `prefix L` inside one to jump back to the project before it.
 | `mtxsave stop [NAME]` | Save, then shut it down |
 | `mtxsave rename OLD NEW` | Rename a stopped project |
 | `mtxsave delete NAME` | Delete a stopped project and its snapshots |
+| `mtxsave update` | Install the newest version, without closing anything |
 
 ## Configure
 

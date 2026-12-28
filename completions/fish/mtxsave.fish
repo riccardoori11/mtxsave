@@ -29,7 +29,7 @@ function __mtxsave_wants_project
     return 0
 end
 
-set -l commands open menu save stop kill new init adopt branch history recover rename delete list config help
+set -l commands open menu save stop kill new init adopt branch history recover rename delete list config update help
 
 complete -c mtxsave -f
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -l help -d 'Show help'
@@ -49,6 +49,7 @@ complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a rename -d 
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a delete -d 'Delete a project configuration'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a list -d 'List projects and their state'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a config -d 'Print the configuration path'
+complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a update -d 'Install the newest version'
 complete -c mtxsave -n "not __fish_seen_subcommand_from $commands" -a help -d 'Show help'
 
 complete -c mtxsave -n '__fish_seen_subcommand_from open' -l no-attach -d 'Start or restore without attaching'

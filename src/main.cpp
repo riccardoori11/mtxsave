@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <thread>
 #include <tuple>
@@ -2443,6 +2444,127 @@ int save_all_projects(const Paths& paths, bool quiet) {
     if (!quiet && totals.done == 0 && totals.failed == 0) std::cout << "No running projects.\n";
     return totals.failed == 0 ? 0 : 1;
 }
+// Gives running projects what this version sets up when it opens one, such as new keys.
+// Unlike opening them, this doesn't change which project was used last.
+int refresh_projects(const Paths& paths) {
+    if (!executable("tmux")) return 0;
+    auto names = configured_projects(paths, false);
+    std::erase_if(names, [](const std::string& name) { return !may_be_running(name); });
+    Totals totals;
+    const auto refresh = [&](const std::string& name) {
+        const ProjectLock lock(paths, name);
+        const auto project = read_project(paths, name);
+        const auto plugin = require_plugin();
+        const auto found = server_settings(name);
+        if (!found.running || found.starting) return;  // Opening it does the same.
+        prepare_config(paths, project);
+        if (found.replaying) reset_output_options(name);
+        configure_server(paths, project, plugin, found);
+    };
+    if (const int ended_by = do_all(paths, names, refresh, totals)) ::raise(ended_by);
+    try_refresh_alerts(paths);
+    if (totals.done) std::cout << "Refreshed " << totals.done << " running project" << (totals.done == 1 ? "" : "s") << ". Nothing was closed.\n";
+    if (totals.failed) std::cerr << "To refresh those later, run mtxsave update again.\n";
+    return totals.failed == 0 ? 0 : 1;
+}
+constexpr const char* releases = "https://github.com/riccardoori11/mtxsave/releases";
+// The numbers of a version such as 0.14.1, or nothing if it isn't one.
+std::vector<int> version_numbers(const std::string& text) {
+    std::vector<int> numbers;
+    std::istringstream input(text);
+    for (std::string part; std::getline(input, part, '.');) {
+        if (part.empty() || part.size() > 6 || part.find_first_not_of("0123456789") != std::string::npos) return {};
+        numbers.push_back(std::stoi(part));
+    }
+    return numbers.size() == 3 ? numbers : std::vector<int>{};
+}
+// Replaces the files of this installation with those in `staged`. First puts all of them
+// next to the old ones, which can fail, for example if the disk is full.
+void install_files(const fs::path& staged, const fs::path& prefix) {
+    std::vector<std::pair<fs::path, fs::path>> files;  // The new version, and where it goes.
+    const auto forget = [&] {
+        std::error_code ignored;
+        for (const auto& file : files) fs::remove(file.first, ignored);
+    };
+    const TerminationSignalsHeld signals_held;
+    try {
+        const UserUmask restored;  // For new folders.
+        for (const auto& entry : fs::recursive_directory_iterator(staged)) {
+            if (entry.is_symlink() || !entry.is_regular_file()) continue;
+            const auto target = prefix / entry.path().lexically_relative(staged);
+            fs::create_directories(target.parent_path());
+            files.emplace_back(target.parent_path() / ("." + target.filename().string() + ".mtxsave-update"), target);
+            fs::copy_file(entry.path(), files.back().first, fs::copy_options::overwrite_existing);
+        }
+        // The program goes last, so that an old one never has to do with missing files.
+        std::stable_partition(files.begin(), files.end(), [&](const auto& file) { return file.second != prefix / "bin/mtxsave"; });
+        for (const auto& [from, to] : files) fs::rename(from, to);
+    } catch (...) { forget(); throw; }
+}
+// Installs the newest release over this one, then refreshes running projects.
+int update(const Paths& paths) {
+    const fs::path self = own_executable();
+    const auto prefix = self.parent_path().parent_path();
+    const auto by_hand = std::string("To install it yourself, see ") + releases + "/latest";
+    if (self.filename() != "mtxsave" || self.parent_path().filename() != "bin" || !fs::is_directory(prefix / "share/mtxsave/tmux-resurrect"))
+        throw std::runtime_error("This copy was not installed from a release, so it can't update itself: " + self.string() + "\n" + by_hand);
+    for (const auto& folder : {prefix / "bin", prefix / "share/mtxsave"})
+        if (::access(folder.c_str(), W_OK) != 0)
+            throw std::runtime_error("You can't change files in " + folder.string() + ". Update mtxsave the way it was installed.\n" + by_hand);
+    for (const char* program : {"curl", "tar", "gzip", "sha256sum"}) require_executable(program);
+
+    const FileLock lock(paths.state / "update.lock");
+    const InterruptsNoted interrupts;
+    const auto step = [&](const std::vector<std::string>& args, const std::string& problem) {
+        auto result = run(args);
+        if (interrupts.noted()) throw std::runtime_error("The update was cancelled. Nothing was changed.");
+        if (result.exit_code != 0) throw std::runtime_error(problem + " Nothing was changed.\n" + trim(result.output));
+        return trim(result.output);
+    };
+    const std::vector<std::string> curl{"curl", "-fsSL", "--fail-early", "--proto", "=https", "--connect-timeout", "15", "--speed-limit", "1", "--speed-time", "30"};
+    const auto with = [&](std::vector<std::string> args) { args.insert(args.begin(), curl.begin(), curl.end()); return args; };
+    // This address leads to the one of the newest release, which ends in its tag.
+    const auto address = step(with({"-I", "-o", "/dev/null", "-w", "%{url_effective}", std::string(releases) + "/latest"}), "Cannot check for a new version.");
+    const auto tag = address.substr(address.rfind('/') + 1);
+    const auto newest = tag.starts_with("v") ? tag.substr(1) : "";
+    if (version_numbers(newest).empty()) throw std::runtime_error("Cannot tell what the newest version is. Nothing was changed.\n" + by_hand);
+    if (version_numbers(newest) <= version_numbers(version)) {
+        std::cout << "mtxsave " << version << " is the newest version.\n" << std::flush;
+        return refresh_projects(paths);  // It may have been installed without that.
+    }
+
+    std::cout << "Downloading mtxsave " << newest << "...\n" << std::flush;
+    struct Folder {
+        fs::path path;
+        explicit Folder(fs::path where) : path(std::move(where)) { fs::remove_all(path); fs::create_directories(path / "files"); }
+        ~Folder() { std::error_code ignored; fs::remove_all(path, ignored); }
+        Folder(const Folder&) = delete;
+        Folder& operator=(const Folder&) = delete;
+    } const folder(paths.state / "update");
+    struct utsname machine{};
+    ::uname(&machine);
+    const auto archive = std::string("mtxsave-linux-") + machine.machine + ".tar.gz";
+    const auto from = std::string(releases) + "/download/" + tag + "/";
+    step(with({"-o", (folder.path / archive).string(), from + archive, "-o", (folder.path / "SHA256SUMS").string(), from + "SHA256SUMS"}),
+         "Cannot download mtxsave " + newest + " for " + machine.machine + ".");
+    std::string expected;
+    std::istringstream sums(read_file(folder.path / "SHA256SUMS"));
+    for (std::string sum, file; sums >> sum >> file;) if (file == archive) expected = sum;
+    if (const auto actual = step({"sha256sum", (folder.path / archive).string()}, "Cannot check the download.");
+        expected.size() != 64 || !actual.starts_with(expected + " "))
+        throw std::runtime_error("The download is damaged. Nothing was changed. Try again.");
+    {
+        const UserUmask restored;  // tar applies it to the files.
+        step({"tar", "-xzf", (folder.path / archive).string(), "--no-same-owner", "-C", (folder.path / "files").string()}, "Cannot unpack the download.");
+    }
+    if (const auto answer = step({(folder.path / "files/bin/mtxsave").string(), "--version"}, "The new version doesn't run on this computer."); answer != "mtxsave " + newest)
+        throw std::runtime_error("The download is not mtxsave " + newest + ". Nothing was changed.");
+    try { install_files(folder.path / "files", prefix); }
+    catch (const std::exception& error) { throw std::runtime_error("Cannot install the update: " + std::string(error.what()) + "\nRun mtxsave update again."); }
+    std::cout << "Updated mtxsave from " << version << " to " << newest << ". What's new: " << releases << "/tag/" << tag << "\n" << std::flush;
+    // Only the new version knows what it sets up.
+    return run({self.string(), "update", "--refresh"}, OutputCapture::inherit).exit_code;
+}
 void list_projects(const Paths& paths) {
     if (!fs::is_directory(paths.config / "projects")) { std::cout << "No projects. Create one with mtxsave init NAME --root DIRECTORY\n"; return; }
     const auto names = configured_projects(paths, true);
@@ -3150,6 +3272,7 @@ void help() {
         "                                        and the worktree of a branch workspace\n"
         "  mtxsave list                          List projects and their state\n"
         "  mtxsave config NAME                   Print the editable configuration path\n"
+        "  mtxsave update                        Install the newest version, also for running projects\n"
         "  mtxsave --help                        Show this help\n"
         "  mtxsave --version                     Show the version\n\n"
         "Each project uses its own tmux server. Detaching automatically saves it.\n"
@@ -3262,6 +3385,11 @@ int main_impl(int argc, char** argv) {
         if (argc != 4) throw std::runtime_error("Usage: mtxsave rename OLD NEW");
         rename_project(paths, argv[2], argv[3]);
         return 0;
+    }
+    if (command == "update") {
+        if (argc == 3 && std::string(argv[2]) == "--refresh") return refresh_projects(paths);  // Internal: run by an older version.
+        if (argc != 2) throw std::runtime_error("Usage: mtxsave update");
+        return update(paths);
     }
     if (command == "alerts") {  // Internal: run by tmux hooks.
         refresh_alerts(paths);

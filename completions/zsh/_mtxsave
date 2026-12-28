@@ -43,6 +43,7 @@ _mtxsave() {
         'delete:delete a project configuration'
         'list:list projects and their state'
         'config:print the path of a project configuration'
+        'update:install the newest version'
         'help:show help'
     )
 
