@@ -22,6 +22,7 @@
 | `mtxsave branch BRANCH [PROJECT]` | Open a git branch in a workspace of its own |
 | `mtxsave save [NAME \| --all] [--quiet]` | Save a project, or every running one |
 | `mtxsave history [NAME] [--all]` | List the earlier saves of a project |
+| `mtxsave recover [WINDOW] [--at NUMBER] [--project NAME]` | Recover one saved window in a running project |
 | `mtxsave open [NAME] --at NUMBER` | Go back to one of them |
 | `mtxsave open -` | Go back to the previous project |
 | `mtxsave stop [NAME \| --all]` | Save a project, then stop it; if saving fails, it keeps running |
@@ -134,7 +135,7 @@ bind g run-shell -b 'mtxsave menu 2>&1'
 ```
 
 `prefix L` goes back to the project you switched from, and pressing it again
-returns. mtxsave leaves `prefix C-p` and `prefix L` alone if you bind them yourself.
+returns. mtxsave leaves `prefix C-p`, `prefix L`, and `prefix U` alone if you bind them yourself.
 
 ## Alerts
 
@@ -176,9 +177,31 @@ Projects are saved when you detach or switch, press `prefix C-s`, or run
 `mtxsave save`. Each save is checked, and a failed one keeps the previous
 snapshot.
 
+### Recovering one window
+
+Closed your editor while a build is running in another window? Press `prefix U`
+or run `mtxsave recover`. Windows missing from the current session come first.
+Use `/` to search, `j` and `k` to move, Enter to recover, or `q` to close.
+The preview shows the save time, session, and each pane's program and directory.
+
+If you know the name, `mtxsave recover code` finds the newest save containing
+`code`, even if you've saved again since closing it. Use
+`mtxsave recover code --at 13` for a specific version. If several windows in
+that save have the same name, `mtxsave recover --at 13` lets you choose one.
+
+Recovery adds a window to the running session. An existing `code` stays open
+and the new copy is named `code-recovered`. The layout, pane titles, working
+directories, active pane, and zoom come back. Programs restart under the same
+rules as a full restore. Other panes keep running and the saved history stays
+unchanged. Terminal text is available only for the save it was captured with.
+
+From another terminal, `mtxsave recover code --project myapp` adds the window
+in the background. The popup needs tmux 3.2 or newer. On older versions,
+run `mtxsave recover` in a pane.
+
 ### Going back to an earlier save
 
-Closed the wrong windows? `mtxsave history` lists how a project looked before:
+`mtxsave history` lists how a project looked before.
 
 ```
 * 14  2026-12-27 17:31  code, server

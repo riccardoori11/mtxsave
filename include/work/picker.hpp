@@ -5,8 +5,9 @@
 #include <vector>
 
 namespace work {
+enum class PickerMode { projects, recovery };
 struct PickerItem {
-    enum class Kind { alert, running, stuck, stopped };
+    enum class Kind { alert, running, stuck, stopped, missing, copy };
     std::string name;
     std::string state;
     Kind kind{Kind::stopped};
@@ -18,17 +19,16 @@ struct PickerPreview {
 };
 struct PickerSource {
     std::function<void(std::vector<PickerItem>&)> refresh;  // Updates the states in place.
-    std::function<PickerPreview(const PickerItem&)> preview;
+    std::function<PickerPreview(const PickerItem&, std::size_t)> preview;
 };
 struct PickerChoice {
     enum class Action { close, open, create };
     Action action{Action::close};
     std::string name;  // The project to open, or a name typed for a new one.
+    std::size_t index{};  // Original position, even for windows with identical names.
 };
-// Fills the terminal with a searchable list of projects and a live preview of
-// the selected one, until the user chooses or closes it. Keys pressed while the
-// items load aren't lost.
-PickerChoice pick_project(const std::function<std::vector<PickerItem>()>& load, const PickerSource& source);
+// Keys pressed while the items load aren't lost.
+PickerChoice pick(PickerMode mode, const std::function<std::vector<PickerItem>()>& load, const PickerSource& source);
 // How many columns text takes up in a terminal, without its colors.
 int display_width(const std::string& text);
 }

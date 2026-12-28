@@ -38,6 +38,7 @@ _mtxsave() {
         'adopt:create a project from this tmux session'
         'branch:open a git branch in a workspace of its own'
         'history:list the earlier saves of a project'
+        'recover:recover a window in a running project'
         'rename:rename a stopped project'
         'delete:delete a project configuration'
         'list:list projects and their state'
@@ -78,6 +79,12 @@ _mtxsave() {
             ;;
         history)
             _arguments '--all[include the oldest ones]' '1::project:_mtxsave_projects'
+            ;;
+        recover)
+            _arguments \
+                '--at[use this save number]:number in the history: ' \
+                '--project[running project]:project:_mtxsave_projects' \
+                '1::window: '
             ;;
         kill)
             _arguments '1::project:_mtxsave_projects'

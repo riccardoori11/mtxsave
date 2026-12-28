@@ -14,6 +14,7 @@ https://github.com/user-attachments/assets/e990d653-bae2-4457-a3f4-1986a9eab272
 
 
 - **Saves itself.** Detach, reboot, and `mtxsave open NAME` brings back your windows, panes, and what was on screen.
+- **Recovers closed windows.** Press `prefix U` to preview a saved window and bring it back while your other jobs keep running.
 - **Picks up conversations.** Panes running Claude Code reopen where you left off.
 - **Keeps projects apart.** Each one has its own tmux server.
 - **Switches fast.** `prefix C-p` searches your projects, with a live preview of each.
@@ -50,6 +51,7 @@ and press `prefix L` inside one to jump back to the project before it.
 | `mtxsave list` | List projects |
 | `mtxsave save [NAME]` | Save now (`prefix C-s`) |
 | `mtxsave history [NAME]` | List earlier saves, to go back to one |
+| `mtxsave recover [WINDOW]` | Bring back one window from its latest save, or pick one with `prefix U` |
 | `mtxsave stop [NAME]` | Save, then shut it down |
 | `mtxsave rename OLD NEW` | Rename a stopped project |
 | `mtxsave delete NAME` | Delete a stopped project and its snapshots |
