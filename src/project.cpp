@@ -10,6 +10,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace work {
@@ -65,14 +66,8 @@ std::string read_file(const fs::path& path) {
     if (in.bad()) throw std::runtime_error("Read failed: " + path.string());
     return out.str();
 }
-void write_atomic(const fs::path& path, const std::string& content) {
-    fs::create_directories(path.parent_path());
-    auto pattern = (path.parent_path() / (path.filename().string() + ".tmp.XXXXXX")).string();
-    std::vector<char> bytes(pattern.begin(), pattern.end());
-    bytes.push_back('\0');
-    const int fd = ::mkstemp(bytes.data());
-    if (fd < 0) throw std::runtime_error("Cannot create " + path.string() + ": " + std::strerror(errno));
-    const fs::path temp(bytes.data());
+// Returns once the content is on the disk. Closes the file. `path` is for the messages.
+static void write_synced(int fd, const fs::path& path, const std::string& content) {
     bool closed = false;
     try {
         std::size_t offset = 0;
@@ -88,13 +83,81 @@ void write_atomic(const fs::path& path, const std::string& content) {
         if (::fsync(fd) < 0) throw std::runtime_error("Cannot sync " + path.string());
         closed = true;
         if (::close(fd) < 0) throw std::runtime_error("Cannot close " + path.string());
-        fs::rename(temp, path);
     } catch (...) {
         if (!closed) ::close(fd);
+        throw;
+    }
+}
+void write_atomic(const fs::path& path, const std::string& content) {
+    fs::create_directories(path.parent_path());
+    auto pattern = (path.parent_path() / (path.filename().string() + ".tmp.XXXXXX")).string();
+    std::vector<char> bytes(pattern.begin(), pattern.end());
+    bytes.push_back('\0');
+    const int fd = ::mkstemp(bytes.data());
+    if (fd < 0) throw std::runtime_error("Cannot create " + path.string() + ": " + std::strerror(errno));
+    const fs::path temp(bytes.data());
+    try {
+        write_synced(fd, path, content);
+        fs::rename(temp, path);
+    } catch (...) {
         std::error_code ignored;
         fs::remove(temp, ignored);
         throw;
     }
+}
+fs::path new_version(const fs::path& path) { return path.string() + ".renaming"; }
+// Waiting for the disk takes nearly all the time, and it syncs many files at once
+// about as fast as one. So child processes each take a share of the files.
+void write_new_versions(const std::vector<Rewrite>& files) {
+    const auto write_share = [&](std::size_t share, std::size_t shares) -> std::string {  // Returns what went wrong.
+        try {
+            for (auto i = share; i < files.size(); i += shares) {
+                const auto& [path, content, time] = files[i];
+                const auto version = new_version(path);
+                const int fd = ::open(version.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+                if (fd < 0) throw std::runtime_error("Cannot create " + path.string() + ": " + std::strerror(errno));
+                write_synced(fd, path, content);
+                fs::last_write_time(version, time);
+            }
+        } catch (const std::exception& error) { return error.what(); }
+        return {};
+    };
+    int fds[2]{-1, -1};
+    auto shares = std::min<std::size_t>(files.size(), 64);
+    if (shares < 4 || ::pipe2(fds, O_CLOEXEC) < 0) shares = 1;
+    std::vector<pid_t> children;
+    while (children.size() + 1 < shares) {
+        const auto pid = ::fork();
+        if (pid < 0) break;  // Too many processes. The shares that are left are written below.
+        if (pid == 0) {
+            const auto message = write_share(children.size(), shares) + '\0';
+            (void)!::write(fds[1], message.data(), message.size());
+            ::_exit(0);  // Without flushing or cleaning up what belongs to the parent.
+        }
+        children.push_back(pid);
+    }
+    std::string failure;
+    for (auto share = children.size(); share < shares && failure.empty(); ++share) failure = write_share(share, shares);
+    if (shares > 1) {
+        ::close(fds[1]);
+        std::string messages;
+        char buffer[4096];
+        for (;;) {
+            const auto count = ::read(fds[0], buffer, sizeof buffer);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            messages.append(buffer, static_cast<std::size_t>(count));
+        }
+        ::close(fds[0]);
+        for (const auto pid : children) while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        // Each child that got to its end wrote one, which is empty if all went well.
+        std::istringstream input(messages);
+        std::size_t finished = 0;
+        for (std::string message; std::getline(input, message, '\0'); ++finished)
+            if (failure.empty()) failure = message;
+        if (failure.empty() && finished < children.size()) failure = "A process that was writing files ended early.";
+    }
+    if (!failure.empty()) throw std::runtime_error(failure);
 }
 
 fs::path existing_project_file(const Paths& paths, const std::string& name) {
