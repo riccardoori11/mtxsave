@@ -192,7 +192,8 @@ that save have the same name, `mtxsave recover --at 13` lets you choose one.
 Recovery adds a window to the running session. An existing `code` stays open
 and the new copy is named `code-recovered`. The layout, pane titles, working
 directories, active pane, and zoom come back. Programs restart under the same
-rules as a full restore. Other panes keep running and the saved history stays
+rules as a full restore, except that a Claude Code conversation already open in
+a terminal isn't opened twice: its pane gets a shell. Other panes keep running and the saved history stays
 unchanged. Terminal text is available only for the save it was captured with.
 
 From another terminal, `mtxsave recover code --project myapp` adds the window

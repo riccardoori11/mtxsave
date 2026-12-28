@@ -636,6 +636,38 @@ std::optional<std::string> claude_command(pid_t pid, const std::vector<std::stri
         return "claude";
     } catch (const std::exception&) { return std::nullopt; }
 }
+// The conversation that a saved command goes back to, if any.
+std::string conversation_of(const std::string& command) {
+    const std::string option = " --resume ";
+    const auto at = command.rfind(option);
+    if (!command.starts_with("claude ") || at == std::string::npos) return "";
+    const auto session = command.substr(at + option.size());
+    return is_session_id(session) ? session : "";
+}
+// Conversations that a Claude Code process has open in any terminal.
+std::set<std::string> open_conversations() {
+    std::set<std::string> result;
+    std::error_code error;
+    for (const auto& process : fs::directory_iterator("/proc", error)) {
+        const auto pid = process.path().filename().string();
+        if (pid.find_first_not_of("0123456789") != std::string::npos) continue;
+        try {
+            const auto status = read_file(process.path() / "stat");
+            std::istringstream fields(status.substr(status.rfind(')') + 1));
+            std::string state;
+            long parent = 0, group = 0, session = 0, terminal = 0;
+            // Without a terminal, its window was just closed and it is about to exit.
+            if (!(fields >> state >> parent >> group >> session >> terminal) || terminal == 0) continue;
+            std::vector<std::string> arguments;
+            std::istringstream line(read_file(process.path() / "cmdline"));
+            for (std::string argument; std::getline(line, argument, '\0');) arguments.push_back(argument);
+            if (arguments.empty()) continue;
+            if (const auto command = claude_command(static_cast<pid_t>(std::stol(pid)), arguments))
+                if (const auto conversation = conversation_of(*command); !conversation.empty()) result.insert(conversation);
+        } catch (const std::exception&) {}  // It exited, or belongs to someone else.
+    }
+    return result;
+}
 // The command in the foreground of the terminal of a pane's first process, or an
 // empty one for a waiting shell, or if the system can't tell. That includes a
 // pipeline whose first command has ended: the rest would do something else alone.
@@ -1822,14 +1854,26 @@ RecoveryTarget recovery_target(const std::string& name) {
 
 // The plugin's full restore switches clients and selects panes by index. Here
 // only its process list and strategies apply. Type into new pane IDs exclusively.
-void restart_window_programs(const Project& project, const SavedWindow& window, const std::vector<std::string>& ids) {
-    if (project.resurrect_processes == "false") return;
+// Returns how many panes were left with a shell as their conversation is open elsewhere.
+std::size_t restart_window_programs(const Project& project, const SavedWindow& window, const std::vector<std::string>& ids) {
+    if (project.resurrect_processes == "false") return 0;
     std::vector<std::vector<std::string>> commands;
+    std::optional<std::set<std::string>> conversations;
+    std::set<std::string> queued;
+    std::size_t already_open = 0;
     const auto scripts = require_plugin() / "scripts";
     for (std::size_t i = 0; i < window.panes.size(); ++i) {
         const auto& pane = window.panes[i];
         if (pane.command.empty() || !safe_to_restore(pane.command)) continue;
         if (!project.claude_sessions && (pane.command == "claude" || pane.command.starts_with("claude "))) continue;
+        if (const auto conversation = conversation_of(pane.command); !conversation.empty()) {
+            // One whose window was just closed needs a moment to go away.
+            for (int tries = 0; !conversations || (!queued.contains(conversation) && conversations->contains(conversation) && tries < 10); ++tries) {
+                if (conversations) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                conversations = open_conversations();
+            }
+            if (conversations->contains(conversation) || !queued.insert(conversation).second) { ++already_open; continue; }
+        }
         commands.push_back({"bash", "-c", R"sh(
             CURRENT_DIR=$1
             . "$1/variables.sh" && . "$1/helpers.sh" && . "$1/process_restore_helpers.sh" || exit 1
@@ -1846,6 +1890,7 @@ void restart_window_programs(const Project& project, const SavedWindow& window, 
     if (!commands.empty())
         for (const auto& result : run_all(commands, plugin_environment(project.name)))
             check(result, "Cannot start a recovered program");
+    return already_open;
 }
 
 std::size_t check_window(const Recovery& choice) {
@@ -1910,6 +1955,7 @@ void recover_window(const Paths& paths, const std::string& name, const std::opti
     std::string id;
     std::vector<std::string> panes;
     bool across = false, tiled = false;
+    std::size_t already_open = 0;
     try {
         for (const auto& pane : window.panes) {
             std::vector<std::string> args;
@@ -1953,13 +1999,14 @@ void recover_window(const Paths& paths, const std::string& name, const std::opti
         commands.add({"select-pane", "-t", panes[active]});
         if (window.zoomed) commands.add({"resize-pane", "-Z", "-t", panes[active]});
         for (const auto& batch : commands.batches()) tmux_check(name, batch, "Cannot restore the saved layout");
-        restart_window_programs(project, window, panes);
+        already_open = restart_window_programs(project, window, panes);
         if (enclosing_project() == name) tmux_check(name, {"select-window", "-t", id}, "Cannot select the recovered window");
     } catch (...) {
         if (!id.empty()) (void)tmux(name, {"kill-window", "-t", id});
         throw;
     }
     std::cout << "Recovered " << label << " from save " << save.number << " in " << name << "\n";
+    if (already_open) std::cout << "A Claude Code conversation in it is already open, so its pane has a shell instead.\n";
 }
 // The tmux session is named after the project when it is created. Rename it
 // in the snapshot the next open restores, so tmux shows the new name. Sessions

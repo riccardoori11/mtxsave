@@ -6,6 +6,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -20,11 +21,11 @@ BINARY = Path(os.environ.get("MTXSAVE_BINARY", ROOT / "build/mtxsave")).resolve(
 
 class RecoveryTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="mtxsave-", dir="/tmp")
-        self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
-        self.env = dict(PATH=os.environ["PATH"], HOME=temp.name, TMUX_TMPDIR=temp.name,
-                        TERM="xterm-256color", SHELL="/bin/bash", LANG="C.UTF-8")
+        self.home = Path(tempfile.mkdtemp(prefix="mtxsave-", dir="/tmp"))
+        self.addCleanup(self.remove_home)
+        self.env = dict(PATH=os.environ["PATH"], HOME=str(self.home), TMUX_TMPDIR=str(self.home),
+                        TERM="xterm-256color", SHELL="/bin/bash", LANG="C.UTF-8",
+                        HISTFILE="/dev/null")  # A closing shell would write to the folder being removed.
         if not (BINARY.parent.parent / "third_party/tmux-resurrect").is_dir() and not (
                 BINARY.parent.parent / "share/mtxsave/tmux-resurrect").is_dir():
             self.env["MTXSAVE_RESURRECT_DIR"] = str(ROOT / "third_party/tmux-resurrect")
@@ -35,6 +36,15 @@ class RecoveryTest(unittest.TestCase):
         self.config = self.home / ".config/mtxsave"
         self.state = self.home / ".local/state/mtxsave/projects/demo"
         self.last = self.state / "resurrect/last"
+
+    def remove_home(self):
+        # Shells and saves that were still running may write there for a moment.
+        for _ in range(50):
+            shutil.rmtree(self.home, ignore_errors=True)
+            if not self.home.exists():
+                return
+            time.sleep(0.05)
+        self.fail(f"Cannot remove {self.home}")
 
     def command(self, *args, error=False):
         result = subprocess.run(args, cwd=self.home, env=self.env, text=True, capture_output=True, timeout=12)
@@ -210,6 +220,36 @@ class RecoveryTest(unittest.TestCase):
         self.wait_for(lambda: editor.exists() and agent.exists())
         self.assertEqual(editor.read_text().strip(), "-S")
         self.assertEqual(agent.read_text().strip(), resume)
+
+    def test_open_conversation_is_not_opened_twice(self):
+        # Any process that is described like Claude Code counts as one.
+        (self.home / ".bash_profile").write_text('claude() { echo "$@" >> "$HOME/agent-args"; }\n')
+        self.start()
+        session = "12345678-9abc-4def-b012-3456789abcde"
+        self.mtx("save")
+        lines = []
+        for line in self.last.read_text().splitlines():
+            fields = line.split("\t")
+            if fields[:3] == ["pane", "demo", "0"]:
+                fields[10] = ":claude --resume " + session
+            lines.append("\t".join(fields))
+        self.last.write_text("\n".join(lines) + "\n")
+        self.tmux("send-keys", "-t", "demo:tools", "sleep 600", "Enter")
+        self.wait_for(lambda: "sleep" in self.panes("tools"))
+        shell = self.tmux("display-message", "-p", "-t", "demo:tools", "#{pane_pid}")
+        pid = Path("/proc", shell, "stat").read_text().rsplit(")", 1)[1].split()[5]
+        started = Path("/proc", pid, "stat").read_text().rsplit(")", 1)[1].split()[19]
+        (self.home / ".claude/sessions").mkdir(parents=True)
+        (self.home / ".claude/projects/p").mkdir(parents=True)
+        (self.home / ".claude/projects/p" / (session + ".jsonl")).write_text("{}\n")
+        (self.home / ".claude/sessions" / (pid + ".json")).write_text(
+            '{"sessionId":"%s","procStart":"%s"}' % (session, started))
+        self.assertIn("already open", self.mtx("recover", "code"))
+        self.assertNotIn("claude", self.tmux("capture-pane", "-p", "-t", "demo:code-recovered"))
+        self.tmux("kill-window", "-t", "demo:tools")
+        self.assertNotIn("already open", self.mtx("recover", "code"))
+        self.wait_for(lambda: (self.home / "agent-args").exists())
+        self.assertEqual((self.home / "agent-args").read_text().strip(), "--resume " + session)
 
     def test_multiple_sessions(self):
         self.start()
