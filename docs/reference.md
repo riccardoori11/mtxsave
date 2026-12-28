@@ -115,6 +115,11 @@ Shared tmux settings, such as key bindings, go in `~/.config/mtxsave/tmux.conf`.
 `prefix C-p` lists your other projects, with a live preview of the selected one.
 Projects that need you come first, then running ones.
 
+If a project runs Claude Code or Codex, the menu says what it is doing: `working`,
+`waiting for you` when it asks something or needs your approval, or `done 5m ago`.
+It says just `running` a day later, or if it can't tell. Claude Code notes this in
+`~/.claude/sessions`. Codex shows it in its terminal title and `~/.codex/sessions`.
+
 | Key | |
 | --- | --- |
 | `j` `k`, arrows, or `C-n` `C-p` | Move |

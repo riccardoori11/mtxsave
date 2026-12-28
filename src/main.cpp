@@ -1,3 +1,4 @@
+#include "work/agents.hpp"
 #include "work/codex.hpp"
 #include "work/history.hpp"
 #include "work/picker.hpp"
@@ -3039,15 +3040,17 @@ void new_project(const Paths& paths, const std::string& client, const std::strin
     if (current) switch_project(paths, *current, name, false, client);
     else open_project(paths, name, false, false);
 }
-std::string time_ago(const fs::path& file) {
-    std::error_code error;
-    const auto saved = fs::last_write_time(file, error);
-    if (error) return "";
-    const auto minutes = std::chrono::duration_cast<std::chrono::minutes>(fs::file_time_type::clock::now() - saved).count();
+std::string time_ago(std::chrono::system_clock::time_point time) {
+    const auto minutes = std::chrono::duration_cast<std::chrono::minutes>(std::chrono::system_clock::now() - time).count();
     if (minutes < 1) return "just now";
     if (minutes < 60) return std::to_string(minutes) + "m ago";
     if (minutes < 24 * 60) return std::to_string(minutes / 60) + "h ago";
     return std::to_string(minutes / (24 * 60)) + "d ago";
+}
+std::string time_ago(const fs::path& file) {
+    std::error_code error;
+    const auto saved = fs::last_write_time(file, error);
+    return error ? "" : time_ago(std::chrono::time_point_cast<std::chrono::system_clock::duration>(fs::file_time_type::clock::to_sys(saved)));
 }
 // Whether something answers on a project's tmux socket. Unlike running(), this
 // doesn't start a process, so that it can be asked often.
@@ -3064,9 +3067,18 @@ bool has_server(const std::string& name) {
     ::close(fd);
     return answers;
 }
-PickerItem picker_item(const Paths& paths, const std::string& name, const ServerState& state) {
+PickerItem picker_item(const Paths& paths, const std::string& name, const ServerState& state, const std::vector<AgentStatus>& agents) {
     if (state.running) {
+        using State = AgentStatus::State;
+        const auto count = [&](State wanted) { return std::count_if(agents.begin(), agents.end(), [&](const AgentStatus& agent) { return agent.state == wanted; }); };
+        const auto several = [](std::ptrdiff_t number) { return number > 1 ? std::to_string(number) + " " : ""; };
+        if (const auto waiting = count(State::waiting)) return {name, several(waiting) + "waiting for you", PickerItem::Kind::waiting};
         if (!state.ringing.empty()) return {name, describe(state.ringing), PickerItem::Kind::alert};
+        if (const auto working = count(State::working)) return {name, several(working) + "working", PickerItem::Kind::working};
+        std::int64_t since = 0;
+        for (const auto& agent : agents) since = std::max(since, agent.since);
+        const std::chrono::system_clock::time_point done{std::chrono::milliseconds(since)};
+        if (std::chrono::system_clock::now() - done < std::chrono::hours(24)) return {name, "done " + time_ago(done), PickerItem::Kind::done};
         return {name, "running", PickerItem::Kind::running};
     }
     const auto last = paths.snapshots(name) / "last";
@@ -3087,9 +3099,12 @@ std::vector<PickerItem> picker_items(const Paths& paths, const std::vector<std::
         asked.push_back(name);
     }
     const auto states = server_states(asked, std::chrono::milliseconds(700));
+    std::vector<std::string> answering;
+    for (std::size_t i = 0; i < asked.size(); ++i) if (states[i].running && !states[i].stuck) answering.push_back(asked[i]);
+    auto agents = agents_in(answering);
     for (std::size_t i = 0; i < asked.size(); ++i) {
         if (states[i].stuck) ask_again[asked[i]] = now + std::chrono::seconds(10);
-        else items[positions[i]] = picker_item(paths, asked[i], states[i]);
+        else items[positions[i]] = picker_item(paths, asked[i], states[i], agents[asked[i]]);
     }
     return items;
 }
@@ -3184,7 +3199,14 @@ void run_picker(const Paths& paths, const std::string& client) {
         auto names = configured_projects(paths, false);
         std::erase(names, *current);
         items = picker_items(paths, names);
-        std::stable_sort(items.begin(), items.end(), [](const PickerItem& a, const PickerItem& b) { return a.kind < b.kind; });
+        std::stable_sort(items.begin(), items.end(), [](const PickerItem& a, const PickerItem& b) {
+            // First those that need you, then the other running ones.
+            const auto rank = [](const PickerItem& item) {
+                using Kind = PickerItem::Kind;
+                return item.kind == Kind::waiting ? Kind::alert : item.kind == Kind::working || item.kind == Kind::done ? Kind::running : item.kind;
+            };
+            return rank(a) < rank(b);
+        });
         return items;
     };
     for (;;) {

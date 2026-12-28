@@ -1,4 +1,5 @@
 #include "work/codex.hpp"
+#include "work/json.hpp"
 #include "work/process.hpp"
 #include "work/project.hpp"
 
@@ -16,6 +17,21 @@
 namespace work {
 bool is_session_id(const std::string& text) {
     return text.size() == 36 && text.find_first_not_of("0123456789abcdefABCDEF-") == std::string::npos;
+}
+std::vector<std::string> stat_fields(const fs::path& folder) {
+    const auto status = read_file(folder / "stat");
+    std::istringstream input(status.substr(status.rfind(')') + 1));
+    std::vector<std::string> fields;
+    for (std::string field; input >> field;) fields.push_back(field);
+    if (fields.size() < 20) throw std::runtime_error("Cannot read a process.");
+    return fields;
+}
+std::map<std::string, std::string> environment_of(const fs::path& folder) {
+    std::map<std::string, std::string> result;
+    std::istringstream environment(read_file(folder / "environ"));
+    for (std::string line; std::getline(environment, line, '\0');)
+        if (const auto equal = line.find('='); equal != std::string::npos) result.emplace(line.substr(0, equal), line.substr(equal + 1));
+    return result;
 }
 namespace {
 struct Invocation {
@@ -74,40 +90,6 @@ Invocation parse(const std::vector<std::string>& arguments) {
     return result;
 }
 
-// The text after "key": in a line of JSON, if it is a string. Quotes inside of
-// strings are escaped, so this doesn't find a key in the text of another one.
-std::optional<std::string> json_string(const std::string& line, const std::string& key) {
-    auto at = line.find('"' + key + "\":");
-    if (at == std::string::npos) return std::nullopt;
-    at = line.find_first_not_of(' ', at + key.size() + 3);
-    if (at == std::string::npos || line[at] != '"') return std::nullopt;
-    std::string result;
-    const auto unit = [&](std::size_t start) -> std::uint32_t {
-        const auto digits = line.substr(std::min(start, line.size()), 4);
-        if (digits.size() != 4 || digits.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return 0xfffd;
-        return static_cast<std::uint32_t>(std::stoul(digits, nullptr, 16));
-    };
-    for (++at; at < line.size(); ++at) {
-        if (line[at] == '"') return result;
-        if (line[at] != '\\') { result += line[at]; continue; }
-        if (++at >= line.size()) break;
-        const auto simple = std::string("nrtbf").find(line[at]);
-        if (line[at] != 'u') { result += simple == std::string::npos ? line[at] : "\n\r\t\b\f"[simple]; continue; }
-        auto code = unit(at + 1);
-        at += 4;
-        if (code >= 0xd800 && code < 0xdc00 && line.compare(std::min(at + 1, line.size()), 2, "\\u") == 0) {
-            code = 0x10000 + ((code - 0xd800) << 10) + ((unit(at + 3) - 0xdc00) & 0x3ff);
-            at += 6;
-        }
-        const auto add = [&](std::uint32_t byte) { result += static_cast<char>(byte); };
-        if (code < 0x80) add(code);
-        else if (code < 0x800) { add(0xc0 | code >> 6); add(0x80 | (code & 0x3f)); }
-        else if (code < 0x10000) { add(0xe0 | code >> 12); add(0x80 | (code >> 6 & 0x3f)); add(0x80 | (code & 0x3f)); }
-        else { add(0xf0 | code >> 18); add(0x80 | (code >> 12 & 0x3f)); add(0x80 | (code >> 6 & 0x3f)); add(0x80 | (code & 0x3f)); }
-    }
-    return std::nullopt;
-}
-
 // Codex keeps each conversation in sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-ID.jsonl.
 std::string id_of(const fs::path& file) {
     const auto name = file.filename().string();
@@ -139,20 +121,10 @@ struct Process {
     std::map<std::string, std::string> environment;
     std::int64_t started{0};  // In milliseconds since 1970.
 };
-std::vector<std::string> stat_fields(const fs::path& folder) {
-    const auto status = read_file(folder / "stat");
-    std::istringstream input(status.substr(status.rfind(')') + 1));
-    std::vector<std::string> fields;
-    for (std::string field; input >> field;) fields.push_back(field);
-    if (fields.size() < 20) throw std::runtime_error("Cannot read a process.");
-    return fields;
-}
 Process inspect(pid_t pid) {
     Process process;
     process.folder = "/proc/" + std::to_string(pid);
-    std::istringstream environment(read_file(process.folder / "environ"));
-    for (std::string line; std::getline(environment, line, '\0');)
-        if (const auto equal = line.find('='); equal != std::string::npos) process.environment.emplace(line.substr(0, equal), line.substr(equal + 1));
+    process.environment = environment_of(process.folder);
     timespec since_boot{};
     ::clock_gettime(CLOCK_BOOTTIME, &since_boot);
     const auto age = since_boot.tv_sec * 1000 + since_boot.tv_nsec / 1000000 - std::stoll(stat_fields(process.folder)[19]) * 1000 / ::sysconf(_SC_CLK_TCK);
@@ -169,11 +141,16 @@ std::string title_of(const Process& process) {
                             {}, std::chrono::milliseconds(1000));
     return result.exit_code == 0 && !result.timed_out ? trim(result.output) : "";
 }
+constexpr const char* action_required = "Action Required";  // After "[ ! ] ", which blinks.
 // The title is made of parts such as "Name | folder". A symbol that shows it is
 // working can come before the name, and a long name can be cut off.
-bool title_has(const std::string& title, const std::string& name) {
+bool title_has(std::string title, const std::string& name) {
     if (name.empty()) return false;
     const std::string separator = " | ";
+    if (const auto at = title.find(action_required); at != std::string::npos && at <= 6) {
+        title.erase(0, at + std::string(action_required).size());
+        title.erase(0, title.find_first_not_of(" |"));
+    }
     const auto text = separator + title + separator;
     if (text.find(separator + name + separator) != std::string::npos) return true;
     for (std::size_t start = separator.size(); start < text.size();) {
@@ -210,8 +187,8 @@ bool has_company(const Process& process, const std::string& own_group, const fs:
     return false;
 }
 // The id of the conversation. Empty if nothing was said yet, and nothing if that isn't certain.
-std::optional<std::string> open_conversation(pid_t pid, const Invocation& invocation) {
-    const auto process = inspect(pid);
+std::optional<std::string> open_conversation(pid_t pid, const Invocation& invocation, const Process& process, const std::string& title,
+                                             std::map<std::string, fs::path>& files) {
     const auto value = [&](const char* name) { const auto at = process.environment.find(name); return at == process.environment.end() ? std::string{} : at->second; };
     const fs::path home = value("CODEX_HOME").empty() ? fs::path(value("HOME")) / ".codex" : fs::path(value("CODEX_HOME"));
 
@@ -228,11 +205,9 @@ std::optional<std::string> open_conversation(pid_t pid, const Invocation& invoca
             const auto file = fs::read_symlink(entry.path(), error);
             if (const auto id = error ? "" : id_of(file); !id.empty() && describe(file).by_user) own.insert(id);
         }
-    if (own.size() == 1) return *own.begin();
-
-    std::map<std::string, fs::path> files;
     for (fs::recursive_directory_iterator entry(home / "sessions", error), end; !error && entry != end; entry.increment(error))
         if (const auto id = id_of(entry->path()); !id.empty()) files.emplace(id, entry->path());
+    if (own.size() == 1) return *own.begin();
     std::map<std::string, std::string> names;  // The last one counts.
     std::ifstream index(home / "session_index.jsonl");
     for (std::string line; std::getline(index, line);)
@@ -240,7 +215,6 @@ std::optional<std::string> open_conversation(pid_t pid, const Invocation& invoca
 
     const auto working = fs::read_symlink(process.folder / "cwd");
     const auto directory = invocation.directory.empty() ? working : fs::weakly_canonical(working / invocation.directory);
-    const auto title = title_of(process);
     std::vector<std::string> named, named_here;
     for (const auto& [id, name] : names)
         if (const auto file = files.find(id); file != files.end() && title_has(title, name)) {
@@ -276,12 +250,46 @@ std::optional<std::vector<std::string>> codex_command(pid_t pid, const std::vect
     for (const auto& option : invocation.options)  // These can't be typed into a shell.
         if (std::any_of(option.begin(), option.end(), [](unsigned char c) { return c < 32 || c == 127; })) return std::vector<std::string>{};
     std::optional<std::string> id;
-    try { id = open_conversation(pid, invocation); } catch (const std::exception&) {}
+    try {
+        const auto process = inspect(pid);
+        std::map<std::string, fs::path> files;
+        id = open_conversation(pid, invocation, process, title_of(process), files);
+    } catch (const std::exception&) {}
     std::vector<std::string> command{"codex"};
     if (!id || !id->empty()) command.push_back("resume");
     command.insert(command.end(), invocation.options.begin(), invocation.options.end());
     if (id && !id->empty()) command.push_back(*id);
     return command;
+}
+AgentStatus codex_status(pid_t pid, const std::vector<std::string>& arguments) {
+    if (!is_codex(arguments)) return {};
+    const auto invocation = parse({arguments.begin() + 1, arguments.end()});
+    if (!invocation.conversation) return {};
+    const auto process = inspect(pid);
+    const auto title = title_of(process);
+    if (const auto at = title.find(action_required); at != std::string::npos && at <= 6) return {AgentStatus::State::waiting};
+    // A spinner, which is a character with a pattern of dots: U+2800 to U+28FF.
+    if (title.size() >= 3 && title[0] == '\xe2' && static_cast<unsigned char>(title[1]) >= 0xa0 && static_cast<unsigned char>(title[1]) <= 0xa3)
+        return {AgentStatus::State::working};
+    std::map<std::string, fs::path> files;
+    const auto id = open_conversation(pid, invocation, process, title, files);
+    const auto file = id ? files.find(*id) : files.end();
+    if (file == files.end()) return {};
+    const auto changed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        fs::file_time_type::clock::to_sys(fs::last_write_time(file->second)).time_since_epoch()).count();
+    if (changed < process.started) return {};  // Nothing was said since it was opened again.
+    // The spinner can be turned off. The conversation also says when Codex starts and ends an answer.
+    std::ifstream input(file->second, std::ios::binary);
+    constexpr std::streamoff most = 262144;
+    input.seekg(0, std::ios::end);
+    const auto length = std::min<std::streamoff>(input.tellg(), most);
+    input.seekg(-length, std::ios::end);
+    std::string end(static_cast<std::size_t>(length), '\0');
+    input.read(end.data(), length);
+    const auto last = [&](const std::string& type) { const auto at = end.rfind("\"payload\":{\"type\":\"" + type + '"'); return at == std::string::npos ? -1 : static_cast<std::ptrdiff_t>(at); };
+    const auto ended = std::max(last("task_complete"), last("turn_aborted"));
+    if (ended < 0 || ended < last("task_started")) return {AgentStatus::State::working};
+    return {AgentStatus::State::done, changed};
 }
 bool reopens_codex(const std::vector<std::string>& arguments) {
     if (arguments.empty() || arguments.front() != "codex") return false;

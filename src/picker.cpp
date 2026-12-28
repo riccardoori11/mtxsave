@@ -351,11 +351,12 @@ private:
         const auto& item = items_[matches_[row]];
         const bool current = row == selected_;
         const std::string number = !searching_ && row < 9 ? std::to_string(row + 1) : " ";
-        const std::string color = item.kind == Kind::alert ? "\033[33m" : item.kind == Kind::stuck ? "\033[31m" :
-                                  item.kind == Kind::running || item.kind == Kind::missing ? "\033[32m" : dim;
+        const bool needs_you = item.kind == Kind::alert || item.kind == Kind::waiting;
+        const std::string color = needs_you ? "\033[33m" : item.kind == Kind::stuck ? "\033[31m" : item.kind == Kind::working ? "\033[36m" :
+                                  item.kind == Kind::running || item.kind == Kind::done || item.kind == Kind::missing ? "\033[32m" : dim;
         return spread((current ? "\033[1;36m▌\033[0m " : "  ") + std::string(dim) + number + reset + "  " +
                           (current ? "\033[1m" : "") + item.name + reset,
-                      color + (item.kind == Kind::alert ? "● " : "") + item.state + reset, list_width_ - 1);
+                      color + (needs_you ? "● " : "") + item.state + reset, list_width_ - 1);
     }
     void draw() {
         winsize size{};
