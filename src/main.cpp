@@ -750,11 +750,13 @@ std::set<std::string> live_panes(const std::string& name, const fs::path& snapsh
         if (!line.empty() && !copies.contains(line.substr(0, line.find('\t')))) result.insert(line);
     return result;
 }
+// For a moment, tmux doesn't know the current folder of a pane it has just created.
+const std::string pane_folder = "#{?pane_current_path,#{pane_current_path},#{pane_start_path}}";
 // Corrects what the plugin wrote about each pane: it escapes spaces in folders,
 // drops backslashes from titles, and finds commands by the first digits of their process id, without quotes.
 void normalize_snapshot(const std::string& name, const fs::path& last) {
     const auto response = tmux(name, {"list-panes", "-a", "-F",
-        "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}\t#{pane_title}\t#{pane_current_path}"}, OutputCapture::complete);
+        "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}\t#{pane_title}\t" + pane_folder}, OutputCapture::complete);
     check(response, "Cannot inspect saved directories");
     struct Live { std::string pid, title, directory; };
     std::map<std::string, Live> panes;
@@ -1327,7 +1329,7 @@ bool save_directly(const Paths& paths, const std::string& name) {
         "display-message", "-p", "options\t#{@resurrect-hook-post-save-all}#{@resurrect-hook-post-save-layout}#{@resurrect-delete-backup-after}"
             "#{?#{==:#{@resurrect-capture-pane-contents},on},on,}", ";",
         "list-panes", "-a", "-F", "pane\t#{session_name}\t#{window_index}\t#{window_active}\t:#{window_flags}\t#{pane_index}\t#{pane_title}\t"
-            ":#{pane_current_path}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{session_grouped}", ";",
+            ":" + pane_folder + "\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{session_grouped}", ";",
         "list-windows", "-a", "-F", "window\t#{session_name}\t#{window_index}\t:#{window_name}\t#{window_active}\t:#{window_flags}\t#{window_layout}\t#{window_id}", ";",
         "display-message", "-p", "state\t#{client_session}\t#{client_last_session}"}, OutputCapture::complete);
     if (dump.exit_code != 0) return false;
