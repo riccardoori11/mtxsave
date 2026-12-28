@@ -120,15 +120,29 @@ If a project runs Claude Code or Codex, the menu says what it is doing: `working
 It says just `running` a day later, or if it can't tell. Claude Code notes this in
 `~/.claude/sessions`. Codex shows it in its terminal title and `~/.codex/sessions`.
 
-| Key | |
+Type to search: `dst` finds `docs-site`. As in Vim, Escape switches to normal mode,
+where keys are commands, and `i` switches back to typing.
+
+| While typing | |
 | --- | --- |
+| Tab | Complete the selected name |
+| Enter or a click | Open the selected project |
+| Arrows or `C-n` `C-p` | Move |
+| `C-u` | Clear the search |
+| Escape | Normal mode, keeping the search |
+
+| Normal mode | |
+| --- | --- |
+| `i` | Type again |
 | `j` `k`, arrows, or `C-n` `C-p` | Move |
 | `gg` `G`, `C-d` `C-u` | First or last, half a page down or up |
 | Enter, `l`, or a click | Open |
 | `1` to `9` | Open that project |
-| `/` | Search; `dst` finds `docs-site`. Enter opens the best match, Escape goes back to moving |
+| Tab | Complete the selected name |
 | `c` | Create a project |
 | `q` or Escape | Close (Escape first clears a search) |
+
+`C-c` always closes the menu.
 
 In terminals narrower than about 80 columns there is no preview.
 
@@ -203,7 +217,7 @@ snapshot.
 
 Closed your editor while a build is running in another window? Press `prefix U`
 or run `mtxsave recover`. Windows missing from the current session come first.
-Use `/` to search, `j` and `k` to move, Enter to recover, or `q` to close.
+Type to search and press Enter to recover. The keys are those of the project menu.
 The preview shows the save time, session, and each pane's program and directory.
 
 If you know the name, `mtxsave recover code` finds the newest save containing

@@ -80,7 +80,7 @@ class Agents(unittest.TestCase):
         self.tmux("menu", "resize-window", "-t", "menu:code", "-x", "120", "-y", "30")
         for _ in range(100):
             screen = self.tmux("menu", "capture-pane", "-p", "-t", "menu:code")
-            if found := re.findall(r"^[▌ ] +\d +(\w+) +(.*?) *│", screen, re.M):
+            if found := re.findall(r"^[▌ ] +(\w+) +(.*?) *│", screen, re.M):
                 if len(found) == 3:
                     return found
             time.sleep(0.05)
@@ -117,7 +117,7 @@ class Agents(unittest.TestCase):
         self.claude(pid, "waiting")
         for _ in range(100):
             screen = self.tmux("menu", "capture-pane", "-p", "-t", "menu:code")
-            if re.search(r"2 +beta +● waiting for you", screen):  # Still in the same place.
+            if re.search(r"alpha .*\n +beta +● waiting for you", screen):  # Still in the same place.
                 break
             time.sleep(0.05)
         else:

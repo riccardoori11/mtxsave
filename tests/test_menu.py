@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""The project menu's keys, typed into a real terminal: insert mode, normal mode and Tab."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("MTXSAVE_BINARY", ROOT / "build/mtxsave"))
+PROJECTS = ("api", "api-v2", "blog", "home")
+
+
+class MenuTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="mtxsave-")
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.env = {
+            **{key: value for key, value in os.environ.items()
+               if not key.startswith("MTXSAVE_") and key not in ("TMUX", "TMUX_PANE")},
+            "LC_ALL": "C.UTF-8",
+            "MTXSAVE_CONFIG_HOME": str(self.base / "config"),
+            "MTXSAVE_STATE_HOME": str(self.base / "state"),
+            "SHELL": "/bin/sh",
+            "TMUX_TMPDIR": str(self.base),
+        }
+        (self.base / "config").mkdir()
+        (self.base / "root").mkdir()
+        for project in PROJECTS:
+            self.run_command(str(BINARY), "init", project, "--root", str(self.base / "root"))
+            self.addCleanup(self.tmux, f"mtxsave-{project}", "kill-server", check=False)
+        self.addCleanup(self.tmux, "outer", "kill-server", check=False)
+        self.tmux("outer", "-f", "/dev/null", "new-session", "-d", "-s", "t", "-x", "100", "-y", "30",
+                  "env -u TMUX -u TMUX_PANE /bin/sh")
+        self.keys(f"'{BINARY}' open home", "Enter")
+        self.wait_for(lambda: self.attached("home"))
+        self.open_menu()
+
+    def run_command(self, *args, check=True):
+        return subprocess.run(args, env=self.env, check=check, capture_output=True, text=True, timeout=20).stdout
+
+    def tmux(self, socket, *args, check=True):
+        return self.run_command("tmux", "-L", socket, *args, check=check)
+
+    def keys(self, *keys):
+        self.tmux("outer", "send-keys", "-t", "=t:", *keys)
+
+    def screen(self):
+        return self.tmux("outer", "capture-pane", "-p", "-t", "=t:")
+
+    def attached(self, project):
+        return bool(self.tmux(f"mtxsave-{project}", "list-clients", check=False).strip())
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            if time.monotonic() > deadline:
+                self.fail("Timed out. The screen shows:\n" + self.screen())
+            time.sleep(0.05)
+
+    def shows(self, *texts):
+        def found():
+            screen = self.screen()
+            return all(text in screen for text in texts)
+        self.wait_for(found)
+
+    def open_menu(self):
+        self.keys("C-b", "C-p")
+        self.shows("Search projects", "Tab complete  Esc normal")
+
+    def test_typing_searches_at_once_and_an_exact_name_wins(self):
+        self.keys("api")
+        self.shows("> api ", "2/3")
+        self.keys("Enter")
+        self.wait_for(lambda: self.attached("api"))
+
+    def test_tab_completes_the_selected_name(self):
+        self.keys("bl", "Tab")
+        self.shows("> blog ", "1/3")
+        self.keys("C-u", "api", "C-n", "Tab")
+        self.shows("> api-v2 ", "1/3")
+        self.keys("Tab", "Enter")
+        self.wait_for(lambda: self.attached("api-v2"))
+
+    def test_tab_keeps_the_selection_when_other_names_still_match(self):
+        self.keys("api", "Tab")
+        self.shows("> api ", "2/3")
+        self.keys("Enter")
+        self.wait_for(lambda: self.attached("api"))
+
+    def test_tab_without_a_match_changes_nothing(self):
+        self.keys("nosuch", "Tab")
+        self.shows("> nosuch ", "No match")
+
+    def test_escape_makes_keys_commands_and_i_types_again(self):
+        self.keys("jq")
+        self.shows("> jq ")
+        self.keys("C-u", "Escape")
+        self.shows("jk move  i insert  q quit")
+        self.keys("i")
+        self.shows("Tab complete  Esc normal")
+        self.keys("blo")
+        self.shows("> blo ", "1/3")
+        self.keys("Escape")
+        self.shows("> blo ", "jk move  i insert  q quit")
+        self.keys("q")
+        self.wait_for(lambda: "jk move" not in self.screen())
+        self.assertTrue(self.attached("home"))
+
+    def test_escape_twice_closes(self):
+        self.keys("Escape", "Escape")
+        self.wait_for(lambda: "projects" not in self.screen())
+        self.assertTrue(self.attached("home"))
+
+
+if __name__ == "__main__":
+    if not shutil.which("tmux"):
+        raise SystemExit("tmux is required")
+    unittest.main()

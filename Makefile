@@ -14,6 +14,7 @@ test: build/mtxsave
 	python3 tests/test_update.py
 	python3 tests/test_codex.py
 	python3 tests/test_agents.py
+	python3 tests/test_menu.py
 
 build/mtxsave: $(OBJECTS) build/flags/LDFLAGS
 	$(CXX) $(CXXFLAGS) $(OBJECTS) $(LDFLAGS) -o $@

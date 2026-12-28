@@ -10,7 +10,7 @@ target_compile_features(mtxsave PRIVATE cxx_std_20)
 target_compile_options(mtxsave PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 include(CTest)
 if(BUILD_TESTING)
-  foreach(name suspended recover update codex agents)
+  foreach(name suspended recover update codex agents menu)
     add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -E env MTXSAVE_BINARY=$<TARGET_FILE:mtxsave>
              python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${name}.py)
   endforeach()
