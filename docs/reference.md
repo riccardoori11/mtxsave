@@ -160,18 +160,22 @@ returns. mtxsave leaves `prefix C-p`, `prefix L`, and `prefix U` alone if you bi
 
 ## Alerts
 
-When a program rings the terminal bell in a project you aren't looking at, your
-status line shows `● NAME`, and the project moves to the top of the menu. Opening
-it takes you to the window that rang. Visiting that window clears the alert.
+When something in another project needs you, your status line shows `● NAME`:
 
-To be told when a long command ends, ring the bell after it:
+- **Green:** Claude Code or Codex is done. Visiting the project clears it.
+- **Yellow:** Claude Code or Codex is waiting for your answer or approval, or a
+  program rang the terminal bell.
+
+You don't need to change any Claude Code or Codex settings. It takes about two
+seconds to show, and a project that is open in another terminal isn't mentioned.
+
+A project that rang also moves to the top of the menu. Opening it takes you to the
+window that rang, and visiting that window clears the alert. To be told when a long
+command ends, ring the bell after it:
 
 ```sh
 make test; printf '\a'
 ```
-
-For Claude Code, set `"preferredNotifChannel": "terminal_bell"` in
-`~/.claude/settings.json`.
 
 In `~/.config/mtxsave/tmux.conf` you can move alerts, which normally go at the
 start of `status-right`, by placing `#{@mtxsave_alerts}` in `status-right`

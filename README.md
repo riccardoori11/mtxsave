@@ -19,7 +19,7 @@ https://github.com/user-attachments/assets/e990d653-bae2-4457-a3f4-1986a9eab272
 - **Keeps projects apart.** Each one has its own tmux server.
 - **Switches fast.** `prefix C-p` searches your projects, with a live preview of each.
 - **Shows what your agents are doing.** The menu says if Claude Code or Codex is working, waiting for you, or done.
-- **Tells you when you're needed.** A bell in another project shows up in your status line.
+- **Tells you when you're needed.** Your status line shows when Claude Code or Codex is done or waiting in another project, or when a bell rings there.
 
 ## Install
 

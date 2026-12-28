@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <poll.h>
 #include <random>
 #include <set>
 #include <sstream>
@@ -287,11 +288,15 @@ std::vector<std::string> configured_projects(const Paths& paths, bool warn) {
 // Alerts: tmux marks a window that rings the bell while nobody is looking at it,
 // and clears the mark once it is visited. Every project has its own server, so
 // mtxsave passes the marks on: hooks run refresh_alerts when they change, which
-// puts the names of ringing projects in the status line of all the others.
+// puts the names of ringing projects in the status line of all the others. Claude Code
+// and Codex needn't ring: while a project is on screen, its status line keeps
+// "mtxsave watch" running, which notices when one of them is done or waits.
 constexpr const char* alerts_option = "@mtxsave_alerts";    // What the status line shows.
 constexpr const char* ringing_option = "@mtxsave_ringing";  // Whether this server has marked windows.
 constexpr const char* previous_option = "@mtxsave_previous";  // The project a switch came from.
 constexpr const char* configured_option = "@mtxsave_alerts_configured";
+constexpr const char* alerts_version = "2";                 // The value of configured_option. Changes with what is configured.
+constexpr const char* watch_option = "@mtxsave_watch";      // The command that the status line runs.
 constexpr const char* alert_hook_index = "[1977]";          // Leaves room for hooks in the user's tmux.conf.
 
 struct RingingWindow { std::string id, name; };
@@ -299,6 +304,7 @@ struct RingingWindow { std::string id, name; };
 constexpr const char* rings_format = "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}";
 struct ServerState {
     bool running{false}, alerts_configured{false}, stuck{false};  // Stuck: it doesn't answer.
+    bool attached{false}, quiet{false};  // On screen somewhere, and bell-action none, which turns alerts off.
     std::string alerts;  // The value of alerts_option.
     std::vector<RingingWindow> ringing;
 };
@@ -318,7 +324,8 @@ std::vector<ServerState> server_states(const std::vector<std::string>& names, st
         commands.push_back(tmux_args(names[i], {
             "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
                 std::string("set-option -gF ") + ringing_option + " " + tmux_quote(rings), ";",
-            "display-message", "-p", std::string("#{") + configured_option + "} #{" + alerts_option + "}", ";",
+            "display-message", "-p", std::string("#{?#{m:*[1-9]*,#{S:#{session_attached}}},1,0} #{?#{==:#{bell-action},none},1,0} #{") +
+                configured_option + "} #{" + alerts_option + "}", ";",
             "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}));
     }
     const auto results = run_all(commands, clean_tmux, timeout);
@@ -330,8 +337,11 @@ std::vector<ServerState> server_states(const std::vector<std::string>& names, st
         std::istringstream lines(results[i].output);
         std::string line;
         std::getline(lines, line);
+        state.attached = line.starts_with("1");
+        state.quiet = line.size() > 2 && line[2] == '1';
+        line.erase(0, 4);
         const auto space = line.find(' ');
-        state.alerts_configured = space != 0;
+        state.alerts_configured = line.substr(0, space) == alerts_version;
         if (space != std::string::npos) state.alerts = line.substr(space + 1);
         while (std::getline(lines, line)) {
             std::istringstream fields(line);
@@ -391,7 +401,8 @@ ProcessResult tmux_together(const std::string& name, const std::vector<std::stri
 // are the values of status-right and status-right-length.
 void configure_alerts(const std::string& name, const std::string& status, const std::string& length) {
     const auto refresh = "run-shell -b " + tmux_quote(format_escape(own_command()) + " alerts >/dev/null 2>&1 || true");
-    std::vector<std::string> setup{"set-option", "-g", configured_option, "1"};
+    std::vector<std::string> setup{"set-option", "-g", configured_option, alerts_version, ";",
+                                   "set-option", "-g", watch_option, argument_escape("exec " + own_command() + " watch 2>/dev/null")};
     const auto hook = [&](const std::string& event, const std::string& condition) {
         setup.insert(setup.end(), {";", "set-hook", "-g", event + alert_hook_index, "if-shell -F " + tmux_quote(condition) + " " + tmux_quote(refresh)});
     };
@@ -402,40 +413,103 @@ void configure_alerts(const std::string& name, const std::string& status, const 
     for (const char* event : {"client-session-changed", "session-window-changed", "window-unlinked"})
         hook(event, "#{&&:" + ringing + ",#{!=:" + ringing + "," + rings_format + "}}");
 
-    // Leave the status line alone if the user's tmux.conf already places the alerts.
-    if (!length.empty() && status.find(alerts_option) == std::string::npos)
-        setup.insert(setup.end(), {";", "set-option", "-g", "status-right", argument_escape(std::string("#{") + alerts_option + "}" + status), ";",
-                                   "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.c_str()) + 40)});
+    hook("client-attached", "1");
+    setup.insert(setup.end(), {";", "set-hook", "-g", std::string("client-detached") + alert_hook_index,
+                               "run-shell -b " + tmux_quote(format_escape(own_command()) + " alerts --left " + name + " >/dev/null 2>&1 || true")});
+
+    // Leave the alerts where they are if the user's tmux.conf already places them.
+    const bool placed = status.find(alerts_option) != std::string::npos, watched = status.find(watch_option) != std::string::npos;
+    if (!length.empty() && !(placed && watched)) {
+        // The option holds the command, as the status line would change any % and # in it.
+        const auto added = (watched ? "" : std::string("#(#{") + watch_option + "})") + (placed ? "" : std::string("#{") + alerts_option + "}");
+        setup.insert(setup.end(), {";", "set-option", "-g", "status-right", argument_escape(added + status)});
+        if (!placed) setup.insert(setup.end(), {";", "set-option", "-g", "status-right-length", std::to_string(std::atoi(length.c_str()) + 40)});
+    }
     (void)tmux_together(name, setup);
+}
+// Its time is when a terminal last left the project. What agents did before was seen.
+fs::path left_file(const Paths& paths, const std::string& name) { return paths.project_state(name) / "left"; }
+void note_left(const Paths& paths, const std::string& name) {
+    if (fs::is_directory(paths.project_state(name))) std::ofstream(left_file(paths, name)) << "\n";
 }
 void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answer_time) {
     // One at a time, so the last to finish has seen the newest state.
     const FileLock lock(paths.state / "alerts.lock");
-    std::vector<std::pair<std::string, std::string>> active;  // Name and the alerts it shows.
-    std::vector<std::string> ringing;
+    std::vector<std::pair<std::string, const ServerState*>> active;
+    std::vector<std::pair<std::string, std::string>> alerting;  // Name and color.
     const auto names = configured_projects(paths, false);
     const auto states = server_states(names, timeout);
+    const auto agents = agents_in(names);
     for (std::size_t i = 0; i < names.size(); ++i) {
         const auto& name = names[i];
         const auto& state = states[i];
         if (!state.running) continue;
-        active.emplace_back(name, state.alerts);
+        active.emplace_back(name, &state);
         // A project that has been running since before mtxsave had alerts.
         if (!state.alerts_configured) configure_alerts(name, server_option(name, "status-right"), server_option(name, "status-right-length"));
-        if (!state.ringing.empty()) ringing.push_back(name);
+        bool waiting = !state.ringing.empty(), done = false;
+        if (!state.quiet && !state.attached) {
+            const auto file = left_file(paths, name);
+            if (!fs::exists(file)) note_left(paths, name);  // What was done before mtxsave kept track isn't news.
+            std::error_code error;
+            const auto written = fs::last_write_time(file, error);
+            const auto left = error ? std::chrono::milliseconds::max() :
+                std::chrono::duration_cast<std::chrono::milliseconds>(fs::file_time_type::clock::to_sys(written).time_since_epoch());
+            if (const auto found = agents.find(name); found != agents.end())
+                for (const auto& agent : found->second) {
+                    waiting = waiting || agent.state == AgentStatus::State::waiting;
+                    done = done || (agent.state == AgentStatus::State::done && agent.since > left.count());
+                }
+        }
+        if (waiting || done) alerting.emplace_back(name, waiting ? "yellow" : "green");
     }
     std::vector<std::vector<std::string>> changes;
-    for (const auto& [name, shown] : active) {
+    for (const auto& [name, state] : active) {
         std::string alerts;
-        for (const auto& other : ringing)
-            if (other != name) alerts += "#[fg=black,bg=yellow] ● " + other + " #[default] ";
-        if (alerts != shown) changes.push_back(tmux_args(name, {"set-option", "-g", alerts_option, alerts}));
+        for (const auto& [other, color] : alerting)
+            if (other != name) alerts += "#[fg=black,bg=" + color + "] ● " + other + " #[default] ";
+        if (alerts != state->alerts) changes.push_back(tmux_args(name, {"set-option", "-g", alerts_option, alerts}));
     }
     (void)run_all(changes, clean_tmux, timeout);
 }
 // Alerts are an extra: failing to update them must not fail the command.
 void try_refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answer_time) {
     try { refresh_alerts(paths, timeout); } catch (const std::exception&) {}
+}
+// Runs in the status line of every project that is on screen. One of them looks at what
+// the agents do, which is cheap, and asks the tmux servers only when that has changed.
+void watch_agents(const Paths& paths) {
+    std::cout << std::endl;  // Until it has printed something, tmux shows that it isn't ready.
+    fs::create_directories(paths.state);
+    const int lock = ::open((paths.state / "watch.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0) return;
+    using Clock = std::chrono::steady_clock;
+    bool chosen = false;
+    std::string before;
+    auto checked = Clock::now();
+    for (;;) {
+        chosen = chosen || ::flock(lock, LOCK_EX | LOCK_NB) == 0;
+        const bool check_all = Clock::now() - checked > std::chrono::minutes(1);
+        if (check_all) {
+            checked = Clock::now();
+            std::error_code error;
+            // After an update or when nobody looks, stop. tmux starts it again with the status line.
+            if (fs::read_symlink("/proc/self/exe", error).string().ends_with(" (deleted)") || error) return;
+            const auto attached = run({"tmux", "display-message", "-p", "#{S:#{session_attached}}"}, OutputCapture::complete);
+            if (attached.exit_code != 0 || attached.output.find_first_of("123456789") == std::string::npos) return;
+        }
+        if (chosen) try {
+            std::string now;
+            for (const auto& [name, agents] : agents_in(configured_projects(paths, false)))
+                for (const auto& agent : agents) now += name + " " + std::to_string(static_cast<int>(agent.state)) + " " + std::to_string(agent.since) + "\n";
+            if (now != before || check_all) {
+                refresh_alerts(paths);
+                before = std::move(now);
+            }
+        } catch (const std::exception&) {}  // Try again.
+        pollfd output{STDOUT_FILENO, 0, 0};
+        if (::poll(&output, 1, 2000) > 0) return;  // The tmux server has exited.
+    }
 }
 void prepare_snapshot_directory(const Paths& paths, const std::string& name) {
     const auto snapshot_path = paths.snapshots(name).string();
@@ -547,6 +621,7 @@ void configure_server(const Paths& paths, const Project& project, const fs::path
         setup.insert(setup.end(), {";", "bind-key", back_key, "run-shell", "-b", format_escape(own_command()) + back_marker + "'#{client_name}' 2>&1 || true"});
     check(tmux_together(name, setup), "Cannot configure the project's tmux server");
     configure_alerts(name, found.status, found.status_length);
+    if (!fs::exists(left_file(paths, name))) note_left(paths, name);
 }
 Environment plugin_environment(const std::string& name) {
     const auto context = tmux(name, {"display-message", "-p", "#{socket_path},#{pid},0"}, OutputCapture::complete);
@@ -3462,7 +3537,12 @@ int main_impl(int argc, char** argv) {
         if (argc != 2) throw std::runtime_error("Usage: mtxsave update");
         return update(paths);
     }
+    if (command == "watch" && argc == 2) {  // Internal: run by the status line.
+        watch_agents(paths);
+        return 0;
+    }
     if (command == "alerts") {  // Internal: run by tmux hooks.
+        if (argc == 4 && std::string(argv[2]) == "--left" && is_valid_name(argv[3])) note_left(paths, argv[3]);
         refresh_alerts(paths);
         return 0;
     }

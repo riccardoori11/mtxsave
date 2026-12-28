@@ -125,6 +125,93 @@ class Agents(unittest.TestCase):
         self.tmux("beta", "kill-window", "-t", "beta:code")
         self.assertIn(("beta", "running"), self.menu())
 
+    def look_at(self, project):
+        """Shows a project in a terminal, instead of the one shown before."""
+        self.tmux("terminal", "-f", "/dev/null", "new-session", "-d", "-s", "terminal", "-x", "150", "-y", "10")
+        self.tmux("terminal", "respawn-pane", "-k", "-t", "terminal:", f"env -u TMUX tmux -L mtxsave-{project} attach")
+        self.wait(lambda: self.tmux(project, "list-clients"))
+        for other in {"menu", "alpha", "beta", "gamma"} - {project}:
+            self.wait(lambda: not self.tmux(other, "list-clients"))
+
+    def wait(self, condition):
+        for _ in range(200):
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(self.status_line())
+
+    def status_line(self):
+        return self.tmux("terminal", "capture-pane", "-p", "-t", "terminal:").rstrip().split("\n")[-1]
+
+    def alerts(self, project="menu"):
+        return re.findall(r"bg=(\w+)\] ● (\w+)", self.tmux(project, "show-options", "-gqv", "@mtxsave_alerts"))
+
+    def test_status_line_tells_when_an_agent_is_done(self):
+        self.look_at("menu")
+        pid = self.start("beta", "claude")
+        self.claude(pid, "busy")
+        time.sleep(2.5)
+        self.assertEqual(self.alerts(), [])
+        self.claude(pid, "idle")
+        self.wait(lambda: "● beta" in self.status_line())
+        self.assertNotIn("not ready", self.status_line())
+        self.assertEqual(self.alerts(), [("green", "beta")])
+        self.claude(pid, "waiting")
+        self.wait(lambda: self.alerts() == [("yellow", "beta")])
+        self.claude(pid, "busy")
+        self.wait(lambda: "●" not in self.status_line())
+
+    def test_visiting_a_project_clears_what_was_done(self):
+        self.look_at("menu")
+        beta, gamma = self.start("beta", "claude"), self.start("gamma", "claude")
+        self.claude(beta, "idle")
+        self.claude(gamma, "idle")
+        self.wait(lambda: self.alerts() == [("green", "beta"), ("green", "gamma")])
+        self.look_at("beta")
+        self.wait(lambda: "● gamma" in self.status_line() and "● beta" not in self.status_line())
+        self.claude(beta, "idle")  # Done while it is on screen.
+        time.sleep(2.5)
+        self.look_at("menu")
+        self.wait(lambda: self.alerts() == [("green", "gamma")])
+        time.sleep(2.5)
+        self.assertEqual(self.alerts(), [("green", "gamma")])
+        self.claude(beta, "idle")  # Done again after leaving.
+        self.wait(lambda: self.alerts() == [("green", "beta"), ("green", "gamma")])
+        self.claude(beta, "waiting")
+        self.look_at("beta")
+        self.look_at("menu")  # Without answering.
+        self.wait(lambda: self.alerts() == [("yellow", "beta"), ("green", "gamma")])
+
+    def test_alerts_can_be_turned_off(self):
+        self.tmux("beta", "set-option", "-g", "bell-action", "none")
+        self.look_at("menu")
+        for name in ("beta", "gamma"):
+            self.claude(self.start(name, "claude"), "idle")
+        self.wait(lambda: self.alerts() == [("green", "gamma")])
+
+    def test_projects_from_an_older_version_get_it(self):
+        self.tmux("menu", "set-option", "-g", "@mtxsave_alerts_configured", "1")
+        self.tmux("menu", "set-option", "-g", "status-right", "#{@mtxsave_alerts}#{@mtxsave_alerts} 100%% mine")
+        self.mtx("alerts")
+        self.mtx("open", "menu", "--no-attach")
+        self.assertEqual(self.tmux("menu", "show-options", "-gv", "status-right"), "#(#{@mtxsave_watch})#{@mtxsave_alerts}#{@mtxsave_alerts} 100%% mine")
+
+    def test_only_what_is_on_screen_is_watched(self):
+        def watching():
+            found = []
+            for process in Path("/proc").glob("[0-9]*"):
+                try:
+                    if (process / "cmdline").read_bytes().endswith(b"mtxsave\0watch\0") and str(self.home).encode() in (process / "environ").read_bytes():
+                        found.append(process.name)
+                except OSError:
+                    pass
+            return found
+        self.assertEqual(watching(), [])
+        self.look_at("menu")
+        self.wait(lambda: len(watching()) == 1)
+        self.tmux("menu", "kill-server")
+        self.wait(lambda: not watching())
+
     def test_codex(self):
         self.start("alpha", "codex")
         self.title("alpha", "⠹ Fix it | home")
