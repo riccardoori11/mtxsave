@@ -1383,9 +1383,12 @@ bool save_directly(const Paths& paths, const std::string& name) {
         std::tm local{};
         char stamp[64]{};
         ::localtime_r(&now, &local);
-        std::strftime(stamp, sizeof stamp, "tmux_resurrect_%Y%m%dT%H%M%S.txt", &local);
-        file = directory / stamp;
-        if (!fs::exists(fs::symlink_status(file))) break;
+        std::strftime(stamp, sizeof stamp, "tmux_resurrect_%Y%m%dT%H%M%S", &local);
+        file = directory / (std::string(stamp) + ".txt");
+        // The next ones in the same second are numbered. These sort after the first, as '_' does after '.'.
+        const auto taken = [&] { return fs::exists(fs::symlink_status(file)); };
+        for (int n = 1; n < 100 && taken(); ++n) file = directory / (std::string(stamp) + (n < 10 ? "_0" : "_") + std::to_string(n) + ".txt");
+        if (!taken()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     write_atomic(file, text);
@@ -1494,15 +1497,14 @@ void save_project(const Paths& paths, const std::string& name, bool quiet, bool 
     } catch (...) { reset_hooks(); throw; }
     try {
         // Upstream snapshot filenames have one-second resolution. Avoid
-        // overwriting (and subsequently deleting) the previous save when a
-        // detach and a manual save occur in the same second.
-        if (previous_file) {
-            using namespace std::chrono;
-            const auto now = system_clock::now();
-            const auto previous_save = fs::file_time_type::clock::to_sys(fs::last_write_time(last));
-            if (floor<seconds>(previous_save) == floor<seconds>(now))
-                std::this_thread::sleep_until(floor<seconds>(now) + seconds(1) + milliseconds(20));
-        }
+        // overwriting (and subsequently deleting) a save of the same second.
+        // After `open --at` that need not be the one `last` points to.
+        using namespace std::chrono;
+        const auto now = system_clock::now();
+        if (std::any_of(previous_files.begin(), previous_files.end(), [&](const fs::path& file) {
+                std::error_code ignored;
+                return floor<seconds>(fs::file_time_type::clock::to_sys(fs::last_write_time(file, ignored))) == floor<seconds>(now);
+            })) std::this_thread::sleep_until(floor<seconds>(now) + seconds(1) + milliseconds(20));
         check(run_plugin(name, plugin / "scripts/save.sh"), "Saving failed");
         if (!fs::is_regular_file(marker))
             throw std::runtime_error("Resurrect did not complete saving. The previous snapshot was retained.");
