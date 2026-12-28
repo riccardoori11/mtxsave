@@ -2015,17 +2015,15 @@ void recover_window(const Paths& paths, const std::string& name, const std::opti
 // The tmux session is named after the project when it is created. Rename it
 // in the snapshot the next open restores, so tmux shows the new name. Sessions
 // the user renamed themselves are left alone.
-bool has_session(const fs::path& snapshot, const std::string& session) {
-    if (!fs::is_regular_file(snapshot)) return false;
-    std::istringstream input(read_file(snapshot));
+bool has_session(const std::string& snapshot, const std::string& session) {
+    std::istringstream input(snapshot);
     for (std::string line; std::getline(input, line);)
-        if (const auto fields = split_tabs(line); fields.size() > 1 && fields[0] == "pane" && fields[1] == session) return true;
+        if (line.starts_with("pane\t") && split_tabs(line)[1] == session) return true;
     return false;
 }
-void rename_snapshot_session(const fs::path& last, const std::string& old_name, const std::string& new_name) {
-    if (!fs::is_regular_file(last) || has_session(last, new_name)) return;  // Two sessions must not become one.
-    const auto original = read_file(last);
-    std::istringstream input(original);
+std::string rename_snapshot_session(const std::string& snapshot, const std::string& old_name, const std::string& new_name) {
+    if (has_session(snapshot, new_name)) return snapshot;  // Two sessions must not become one.
+    std::istringstream input(snapshot);
     std::ostringstream output;
     std::string line;
     while (std::getline(input, line)) {
@@ -2042,7 +2040,7 @@ void rename_snapshot_session(const fs::path& last, const std::string& old_name, 
         }
         output << '\n';
     }
-    if (output.str() != original) write_atomic(fs::canonical(last), output.str());
+    return output.str();
 }
 // Renames a stopped project: its configuration, its snapshots, and the
 // most-recent-project record. A running server keeps the old name in its
@@ -2061,9 +2059,10 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     if (fs::exists(fs::symlink_status(new_file)))
         throw std::runtime_error("Project already exists: " + new_name + ". Nothing was renamed.");
     if (executable("tmux")) {
-        if (running(old_name))
+        const auto answers = run_all({tmux_args(old_name, {"has-session"}), tmux_args(new_name, {"has-session"})}, clean_tmux);
+        if (answers[0].exit_code == 0)
             throw std::runtime_error("Project '" + old_name + "' is running. Stop it first with: mtxsave stop " + old_name);
-        if (running(new_name))
+        if (answers[1].exit_code == 0)
             throw std::runtime_error("A tmux server for '" + new_name + "' is running. Stop it with: mtxsave stop " + new_name);
     }
     const auto old_state = paths.project_state(old_name);
@@ -2077,32 +2076,47 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     std::vector<fs::path> entries;
     for (const auto& entry : fs::directory_iterator(old_state))
         if (entry.path().filename() != "lock") entries.push_back(entry.path().filename());
+    const auto last = paths.snapshots(old_name) / "last";
+    const bool name_taken = fs::is_regular_file(last) && has_session(read_file(last), new_name);
+    std::set<fs::path> saves;
+    if (fs::is_regular_file(last)) saves.insert(fs::canonical(last));
+    for (const auto& save : saves_of(paths, old_name)) saves.insert(fs::canonical(save.file));
+    std::vector<Rewrite> rewrites;
+    for (const auto& save : saves) {
+        const auto original = read_file(save);
+        if (auto renamed = rename_snapshot_session(original, old_name, new_name); renamed != original)
+            rewrites.push_back({save, std::move(renamed), fs::last_write_time(save)});  // The time decides when old saves are deleted.
+    }
+    std::optional<TerminationSignalsHeld> signals_held(std::in_place);  // Ctrl-C waits, instead of leaving half a project.
     std::vector<fs::path> moved;
+    bool configured = false;
     try {
+        // This takes the longest and can fail, for example if the disk is full. So nothing is changed before.
+        write_new_versions(rewrites);
+        const auto old_folder = fs::canonical(old_state);
         for (const auto& entry : entries) {
             fs::rename(old_state / entry, new_state / entry);
             moved.push_back(entry);
         }
-        const bool name_taken = has_session(paths.snapshots(new_name) / "last", new_name);
-        for (const auto& save : saves_of(paths, new_name)) {
-            const auto time = fs::last_write_time(save.file);  // Decides when old saves are deleted.
-            rename_snapshot_session(save.file, old_name, new_name);
-            fs::last_write_time(save.file, time);
+        fs::rename(old_file, new_file);
+        configured = true;
+        for (const auto& rewrite : rewrites) {
+            const auto inside = rewrite.path.lexically_relative(old_folder);  // Unless the user has linked it to somewhere else.
+            const auto save = *inside.begin() == ".." ? rewrite.path : new_state / inside;
+            fs::rename(new_version(save), save);
         }
-        rename_snapshot_session(paths.snapshots(new_name) / "last", old_name, new_name);
         if (const auto output = output_directory(paths, new_name); !name_taken && fs::is_directory(output)) {
             std::vector<std::string> files;
             for (const auto& entry : fs::directory_iterator(output)) files.push_back(entry.path().filename().string());
             for (const auto& file : files)
                 if (file.starts_with(old_name + ":")) fs::rename(output / file, output / (new_name + file.substr(old_name.size())));
         }
-        fs::rename(old_file, new_file);
     } catch (...) {
         // Put back whatever was moved, so the old project stays usable.
-        for (const auto& entry : moved) {
-            std::error_code ignored;
-            fs::rename(new_state / entry, old_state / entry, ignored);
-        }
+        std::error_code ignored;
+        if (configured) fs::rename(new_file, old_file, ignored);
+        for (const auto& entry : moved) fs::rename(new_state / entry, old_state / entry, ignored);
+        for (const auto& rewrite : rewrites) fs::remove(new_version(rewrite.path), ignored);
         throw;
     }
     for (const char* record : {"last-project", "previous-project"})
@@ -2111,9 +2125,10 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     for (const auto& name : configured_projects(paths, false))  // Its branch workspaces.
         if (const auto record = read_branch_record(paths, name); record && record->parent == old_name)
             write_atomic(branch_file(paths, name), new_name + "\n" + record->branch + "\n" + record->worktree + "\n");
+    signals_held.reset();
     if (executable("tmux"))  // Running projects remember which one a terminal came from.
         for (const auto& name : configured_projects(paths, false)) {
-            if (!running(name)) continue;
+            if (!may_be_running(name) || !running(name)) continue;
             std::istringstream options(tmux(name, {"show-options", "-g"}, OutputCapture::complete).output);
             for (std::string line; std::getline(options, line);)
                 if (const auto space = line.find(' '); line.starts_with(previous_option) && line.substr(space + 1) == old_name)

@@ -37,5 +37,11 @@ Project read_project(const Paths& paths, const std::string& name);
 // A new configuration. `windows` replaces the default [window] sections.
 std::string project_template(const fs::path& root, const std::string& windows = "");
 void write_atomic(const fs::path& path, const std::string& content);
+// What a file should become, and the modification time it should have then.
+struct Rewrite { fs::path path; std::string content; fs::file_time_type time; };
+// Writes many files to the disk, each next to the one it is a new version of. To
+// replace that one, rename it. If this throws, some may exist and others not.
+void write_new_versions(const std::vector<Rewrite>& files);
+fs::path new_version(const fs::path& path);
 std::string read_file(const fs::path& path);
 }
