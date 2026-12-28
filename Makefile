@@ -9,6 +9,7 @@ OBJECTS := $(SOURCES:src/%.cpp=build/%.o)
 all: build/mtxsave
 
 test: build/mtxsave
+	python3 tests/test_suspended.py
 	python3 tests/test_recover.py
 	python3 tests/test_update.py
 	python3 tests/test_codex.py

@@ -109,12 +109,55 @@ ProcessResult tmux(const std::string& name, std::vector<std::string> args,
 }
 // A tmux server that is suspended or stuck accepts commands but never answers.
 constexpr std::chrono::milliseconds answer_time{2000};
+enum class Socket { closed, open, suspended };
+// Whether something listens on the socket of a project, which is much cheaper than
+// starting tmux. A suspended server, for example by kill -STOP, accepts connections but
+// never answers. Its state shows that at once. One that is only busy counts as open.
+Socket socket_of(const std::string& name, std::chrono::milliseconds patience = answer_time) {
+    std::error_code error;
+    fs::path folder;
+    if (const char* value = std::getenv("TMUX_TMPDIR"); value && *value) folder = fs::canonical(value, error);
+    if (folder.empty()) folder = "/tmp";
+    folder /= "tmux-" + std::to_string(::getuid());
+    const auto path = (folder / ("mtxsave-" + name)).string();
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (!fs::is_directory(folder, error) || path.size() >= sizeof address.sun_path) return Socket::open;  // Let tmux decide.
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return Socket::open;
+    // EAGAIN: over a hundred connections wait for the server already. A busy one gets to
+    // them, but for a suspended one this would take forever.
+    const auto give_up = std::chrono::steady_clock::now() + patience;
+    int failed = 0;
+    while ((failed = ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) < 0 ? errno : 0) == EAGAIN &&
+           std::chrono::steady_clock::now() < give_up) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    auto found = Socket::open;
+    ucred server{};
+    socklen_t size = sizeof server;
+    if (failed == ENOENT || failed == ECONNREFUSED) found = Socket::closed;
+    else if (failed == EAGAIN) found = Socket::suspended;
+    else if (failed == 0 && ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &server, &size) == 0 && server.pid > 0) {
+        // PID (NAME) STATE ..., where NAME can contain anything.
+        std::ifstream file("/proc/" + std::to_string(server.pid) + "/stat");
+        const std::string stat{std::istreambuf_iterator<char>(file), {}};
+        if (const auto name_end = stat.rfind(") "); name_end != std::string::npos && stat.compare(name_end + 2, 1, "T") == 0) found = Socket::suspended;
+    }
+    ::close(fd);
+    return found;
+}
+// Whether it is worth asking tmux about a project, for going through all projects.
+// Before changing or deleting anything, use running instead.
+bool may_be_running(const std::string& name) { return socket_of(name) != Socket::closed; }
+[[noreturn]] void not_responding(const std::string& name) {
+    throw std::runtime_error("The tmux server of '" + name + "' isn't responding. It may be suspended, or very busy.\n"
+                             "To see it: pgrep -af 'tmux -L mtxsave-" + name + " '");
+}
 // Returns whether it runs.
 bool require_answer(const std::string& name) {
+    if (socket_of(name) == Socket::suspended) not_responding(name);
     const auto result = tmux(name, {"has-session"}, OutputCapture::diagnostic, 2 * answer_time);
-    if (result.timed_out)
-        throw std::runtime_error("The tmux server of '" + name + "' isn't responding. It may be suspended, or very busy.\n"
-                                 "To see it: pgrep -af 'tmux -L mtxsave-" + name + " '");
+    if (result.timed_out) not_responding(name);
     return result.exit_code == 0;
 }
 void require_executable(const std::string& name) {
@@ -127,27 +170,9 @@ void check(const ProcessResult& result, const std::string& context) {
 void tmux_check(const std::string& name, std::vector<std::string> args, const std::string& context) {
     check(tmux(name, std::move(args)), context);
 }
-bool running(const std::string& name) { return tmux(name, {"has-session"}).exit_code == 0; }
-// Whether it is worth asking tmux about a project: false if nothing listens on
-// its socket. Much cheaper than starting tmux, for going through all projects.
-// Before changing or deleting anything, use running instead.
-bool may_be_running(const std::string& name) {
-    std::error_code error;
-    fs::path folder;
-    if (const char* value = std::getenv("TMUX_TMPDIR"); value && *value) folder = fs::canonical(value, error);
-    if (folder.empty()) folder = "/tmp";
-    folder /= "tmux-" + std::to_string(::getuid());
-    const auto path = (folder / ("mtxsave-" + name)).string();
-    sockaddr_un address{};
-    address.sun_family = AF_UNIX;
-    if (!fs::is_directory(folder, error) || path.size() >= sizeof address.sun_path) return true;  // Let tmux decide.
-    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return true;
-    const bool refused = ::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) < 0 &&
-                         (errno == ENOENT || errno == ECONNREFUSED);
-    ::close(fd);
-    return !refused;
+bool running(const std::string& name) {
+    if (socket_of(name) == Socket::suspended) not_responding(name);  // Instead of waiting for it forever.
+    return tmux(name, {"has-session"}).exit_code == 0;
 }
 
 bool is_resurrect_checkout(const fs::path& dir) {
@@ -285,7 +310,9 @@ std::vector<ServerState> server_states(const std::vector<std::string>& names, st
     std::vector<std::vector<std::string>> commands;
     const std::string rings = rings_format;
     for (std::size_t i = 0; i < names.size(); ++i) {
-        if (!may_be_running(names[i])) continue;
+        const auto socket = socket_of(names[i], timeout);
+        states[i].stuck = socket == Socket::suspended;
+        if (socket != Socket::open) continue;
         asked.push_back(i);
         commands.push_back(tmux_args(names[i], {
             "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
@@ -1861,11 +1888,12 @@ bool decimal(const std::string& text) {
     return !text.empty() && text.find_first_not_of("0123456789") == std::string::npos;
 }
 RecoveryTarget recovery_target(const std::string& name) {
+    if (socket_of(name) == Socket::suspended) not_responding(name);
     // Keep TMUX_PANE only when it belongs to this project, so that a project
     // with several sessions gets the new window in the one we are using.
     const auto result = run(tmux_args(name, {"list-windows", "-F", "#{pid}\t#{session_id}\t#{@mtxsave_starting}\t#{window_name}"}),
                             OutputCapture::complete, enclosing_project() == name ? Environment{} : clean_tmux, answer_time);
-    if (result.timed_out) throw std::runtime_error("The tmux server of '" + name + "' isn't responding.");
+    if (result.timed_out) not_responding(name);
     if (result.exit_code != 0 || result.output.empty())
         throw std::runtime_error("Project '" + name + "' is not running. Open it with: mtxsave open " + name);
     RecoveryTarget target;
@@ -2086,6 +2114,8 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     if (fs::exists(fs::symlink_status(new_file)))
         throw std::runtime_error("Project already exists: " + new_name + ". Nothing was renamed.");
     if (executable("tmux")) {
+        for (const auto& name : {old_name, new_name})
+            if (socket_of(name) == Socket::suspended) not_responding(name);
         const auto answers = run_all({tmux_args(old_name, {"has-session"}), tmux_args(new_name, {"has-session"})}, clean_tmux);
         if (answers[0].exit_code == 0)
             throw std::runtime_error("Project '" + old_name + "' is running. Stop it first with: mtxsave stop " + old_name);
@@ -2155,7 +2185,7 @@ void rename_project(const Paths& paths, const std::string& old_name, const std::
     signals_held.reset();
     if (executable("tmux"))  // Running projects remember which one a terminal came from.
         for (const auto& name : configured_projects(paths, false)) {
-            if (!may_be_running(name) || !running(name)) continue;
+            if (socket_of(name) != Socket::open || !running(name)) continue;
             std::istringstream options(tmux(name, {"show-options", "-g"}, OutputCapture::complete).output);
             for (std::string line; std::getline(options, line);)
                 if (const auto space = line.find(' '); line.starts_with(previous_option) && line.substr(space + 1) == old_name)
