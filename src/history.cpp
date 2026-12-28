@@ -37,8 +37,9 @@ std::vector<Save> saves_of(const Paths& paths, const std::string& name) {
         const bool is_current = fs::canonical(entry.path(), error) == current;
         // Versions before 0.13.1 could leave an unfinished one behind.
         if (const auto text = "\n" + read_file(entry.path()); !is_current && (text.find("\npane\t") == std::string::npos || text.find("\nwindow\t") == std::string::npos)) continue;
-        auto time = file.substr(prefix.size());  // YYYYMMDDTHHMMSS.txt
-        const bool dated = time.size() == 19 && time[8] == 'T' && time.find_first_not_of("0123456789T.tx") == std::string::npos;
+        auto time = file.substr(prefix.size());  // YYYYMMDDTHHMMSS.txt, or YYYYMMDDTHHMMSS_NN.txt for more in that second
+        const bool dated = (time.size() == 19 || (time.size() == 22 && time[15] == '_')) && time[8] == 'T' &&
+                           time.find_first_not_of("0123456789T_.tx") == std::string::npos;
         if (dated)
             time = time.substr(0, 4) + "-" + time.substr(4, 2) + "-" + time.substr(6, 2) + " " +
                    time.substr(9, 2) + ":" + time.substr(11, 2) + ":" + time.substr(13, 2);
