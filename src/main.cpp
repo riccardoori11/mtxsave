@@ -323,17 +323,26 @@ std::string server_option(const std::string& name, const std::string& option) {
     while (!value.empty() && value.back() == '\n') value.pop_back();
     return value;
 }
+// Runs tmux commands on one particular server.
+using TmuxServer = std::function<ProcessResult(std::vector<std::string>)>;
 // Runs commands separated by ";" together, or in a few parts if they are longer than
 // the 16 KB that tmux accepts at once. Stops at the first part that fails.
-ProcessResult tmux_together(const std::string& name, const std::vector<std::string>& commands) {
+ProcessResult tmux_together(const TmuxServer& server, const std::vector<std::string>& commands) {
+    ProcessResult all;
     std::vector<std::string> part;
+    const auto run_part = [&] {
+        const auto result = server(part);
+        all.exit_code = result.exit_code;
+        all.output += result.output;
+        return result.exit_code == 0;
+    };
     std::size_t length = 0;
     for (auto start = commands.begin(); start != commands.end();) {
         const auto end = std::find(start, commands.end(), ";");
         std::size_t size = 2;
         for (auto argument = start; argument != end; ++argument) size += argument->size() + 1;
         if (!part.empty() && length + size > 12000) {
-            if (auto result = tmux(name, part); result.exit_code != 0) return result;
+            if (!run_part()) return all;
             part.clear();
             length = 0;
         }
@@ -342,7 +351,11 @@ ProcessResult tmux_together(const std::string& name, const std::vector<std::stri
         length += size;
         start = end == commands.end() ? end : end + 1;
     }
-    return tmux(name, part);
+    (void)run_part();
+    return all;
+}
+ProcessResult tmux_together(const std::string& name, const std::vector<std::string>& commands) {
+    return tmux_together([&](std::vector<std::string> args) { return tmux(name, std::move(args)); }, commands);
 }
 // Best effort, as hooks beside the user's own need tmux 3.0. `status` and `length`
 // are the values of status-right and status-right-length.
@@ -897,8 +910,6 @@ fs::path replay_directory(const Paths& paths, const std::string& name) { return 
 constexpr const char* output_snapshot = "snapshot";
 constexpr const char* saved_line = "── Saved ";
 
-// Runs tmux commands on one particular server.
-using TmuxServer = std::function<ProcessResult(std::vector<std::string>)>;
 // The tmux commands that print everything a pane should bring back.
 std::vector<std::string> capture_commands(const std::string& pane, bool full_screen, bool history) {
     constexpr const char* oldest = "-5000";
@@ -2580,12 +2591,27 @@ void adopt_session(const Paths& paths, std::string name) {
         args.insert(args.begin(), "tmux");
         return run(args, OutputCapture::complete);  // TMUX leads to the right server.
     };
-    const auto ask_tmux = [&](std::vector<std::string> args) {
-        const auto result = server(std::move(args));
+    // tmux prints this line after each answer, which can contain anything else.
+    std::random_device random;
+    const auto separator = "mtxsave-" + std::to_string(random()) + "-" + std::to_string(random());
+    // Leaves what comes after the last answer, which is the error if there was one.
+    const auto take_answers = [&](std::string& output) {
+        std::vector<std::string> answers;
+        std::size_t start = 0;
+        for (std::size_t at = 0; (at = output.find(separator + "\n", at)) != std::string::npos;) {
+            if (at > 0 && output[at - 1] != '\n') { ++at; continue; }  // A list of processes in a pane can show it too.
+            answers.push_back(output.substr(start, at - start));
+            start = at += separator.size() + 1;
+        }
+        output.erase(0, start);
+        return answers;
+    };
+    const auto ask_tmux = [&](const std::vector<std::string>& commands) {
+        auto result = tmux_together(server, commands);
+        auto answers = take_answers(result.output);
         check(result, "Cannot read this tmux session");
-        auto text = result.output;
-        while (!text.empty() && text.back() == '\n') text.pop_back();
-        return text;
+        for (auto& answer : answers) while (answer.ends_with('\n')) answer.pop_back();
+        return answers;
     };
     // TMUX ends in the number of the session. Without it tmux would guess, and
     // take the one used last. A pane may have moved to another session since.
@@ -2594,11 +2620,19 @@ void adopt_session(const Paths& paths, std::string name) {
     if (const char* own_pane = std::getenv("TMUX_PANE"); own_pane && *own_pane) {
         const auto panes = "\n" + server({"list-panes", "-s", "-t", session, "-F", "#{pane_id}"}).output;
         if (panes.find("\n" + std::string(own_pane) + "\n") == std::string::npos)
-            session = ask_tmux({"display-message", "-p", "-t", own_pane, "#{session_id}"});
+            session = ask_tmux({"display-message", "-p", "-t", own_pane, "#{session_id}\n" + separator}).at(0);
     }
-    const auto session_value = [&](const std::string& format) { return ask_tmux({"display-message", "-p", "-t", session + ":", format}); };
-    const auto session_name = session_value("#{session_name}");
-    fs::path root = session_value("#{session_path}");
+    // Everything in one command, so all of it describes the same moment. An empty answer ends the windows.
+    const auto answers = ask_tmux({
+        "display-message", "-p", "-t", session + ":", "#{session_name}\n" + separator + "\n#{session_path}\n" + separator, ";",
+        "show-options", "-gwv", "automatic-rename", ";", "display-message", "-p", separator, ";",
+        "list-windows", "-t", session, "-F", "#{window_index}\n#{window_id}\n#{window_active}\n:#{window_flags}\n#{window_layout}\n:#{window_name}\n" + separator, ";",
+        "display-message", "-p", separator, ";",
+        "list-panes", "-s", "-t", session, "-F", "#{window_index}\n#{pane_id}\n#{pane_active}\n#{alternate_on}\n#{history_size}\n#{pane_pid}\n"
+            ":#{pane_current_command}\n:#{pane_title}\n:" + std::string("#{pane_current_path}\n") + separator});
+    if (answers.size() < 6) throw std::runtime_error("Cannot read this tmux session.");
+    const auto& session_name = answers[0];
+    fs::path root = answers[1];
     std::error_code error;
     if (!fs::is_directory(root, error)) root = fs::current_path();
     root = checked_root(root);
@@ -2612,42 +2646,46 @@ void adopt_session(const Paths& paths, std::string name) {
     if (fs::exists(paths.project(name)))
         throw std::runtime_error("Project already exists: " + name + ". Choose another name: mtxsave adopt NAME");
 
-    struct Pane { std::string id, title, directory, command, full_command; bool active, full_screen, history; };
+    struct Pane { std::string id, title, directory, command, full_command; bool active, full_screen; int history; };
     struct SourceWindow { std::string index, name, flags, layout, automatic_rename; bool active; std::vector<Pane> panes; };
     std::vector<SourceWindow> windows;
     // One field per line: any of them may contain spaces or tabs.
-    const auto lines_of = [&](std::vector<std::string> args) {
+    const auto lines_of = [](const std::string& answer) {
         std::vector<std::string> lines;
-        std::istringstream input(ask_tmux(std::move(args)));
+        std::istringstream input(answer);
         for (std::string line; std::getline(input, line);) {
             std::replace(line.begin(), line.end(), '\t', ' ');
             lines.push_back(line);
         }
         return lines;
     };
-    const bool names_kept = trim(server({"show-options", "-gwv", "automatic-rename"}).output) == "off";
+    const bool names_kept = answers[2] == "off";
+    std::vector<std::string> own_settings;
+    std::size_t next = 3;
+    for (; next < answers.size() && !answers[next].empty(); ++next) {
+        const auto fields = lines_of(answers[next]);
+        if (fields.size() != 6) throw std::runtime_error("Cannot read a window of this tmux session.");
+        windows.push_back({fields[0], fields[5].substr(1), fields[3], fields[4], "", fields[2] == "1", {}});
+        if (!own_settings.empty()) own_settings.push_back(";");
+        own_settings.insert(own_settings.end(), {"show-options", "-wv", "-t", fields[1], "automatic-rename", ";", "display-message", "-p", separator});
+    }
+    const auto renames = ask_tmux(own_settings);
+    if (renames.size() != windows.size()) throw std::runtime_error("Cannot read a window of this tmux session.");
+    for (std::size_t i = 0; i < windows.size(); ++i) windows[i].automatic_rename = renames[i].empty() && names_kept ? "off" : renames[i];
+    // Panes come in the order of the windows. These are told apart by number, as the same one can be in a session twice.
     std::size_t pane_count = 0;
-    // By number, as the same window can be in a session twice.
-    for (const auto& index : lines_of({"list-windows", "-t", session, "-F", "#{window_index}"})) {
-        const auto target = session + ":" + index;
-        const auto fields = lines_of({"display-message", "-p", "-t", target,
-            "#{window_active}\n:#{window_flags}\n#{window_layout}\n:#{window_name}"});
-        if (fields.size() != 4) throw std::runtime_error("Cannot read a window of this tmux session.");
-        SourceWindow window{index, fields[3].substr(1), fields[1], fields[2], "", fields[0] == "1", {}};
-        window.automatic_rename = trim(server({"show-options", "-wqv", "-t", target, "automatic-rename"}).output);
-        if (window.automatic_rename.empty() && names_kept) window.automatic_rename = "off";
-        for (const auto& pane_id : lines_of({"list-panes", "-t", target, "-F", "#{pane_id}"})) {
-            const auto values = lines_of({"display-message", "-p", "-t", pane_id,
-                "#{pane_active}\n#{alternate_on}\n#{history_size}\n#{pane_pid}\n:#{pane_current_command}\n:#{pane_title}\n:#{pane_current_path}"});
-            if (values.size() < 7) throw std::runtime_error("Cannot read a pane of this tmux session.");
-            Pane pane{pane_id, values[5].substr(1), values[6].substr(1), values[4].substr(1), foreground_command(values[3]),
-                      values[0] == "1", values[1] == "1", values[2] != "0"};
-            pane.directory = existing_directory(pane.directory);
-            if (values.size() > 7 || !fs::is_directory(pane.directory, error)) pane.directory = root.string();  // Has a newline or tab in it.
-            window.panes.push_back(std::move(pane));
-            ++pane_count;
-        }
-        windows.push_back(std::move(window));
+    auto owner = windows.begin();
+    while (++next < answers.size()) {
+        const auto values = lines_of(answers[next]);
+        if (values.size() < 9) throw std::runtime_error("Cannot read a pane of this tmux session.");
+        while (owner != windows.end() && owner->index != values[0]) ++owner;
+        if (owner == windows.end()) throw std::runtime_error("Cannot read a window of this tmux session.");
+        Pane pane{values[1], values[7].substr(1), values[8].substr(1), values[6].substr(1), foreground_command(values[5]),
+                  values[2] == "1", values[3] == "1", std::atoi(values[4].c_str())};
+        pane.directory = existing_directory(pane.directory);
+        if (values.size() > 9 || !fs::is_directory(pane.directory, error)) pane.directory = root.string();  // Has a newline or tab in it.
+        owner->panes.push_back(std::move(pane));
+        ++pane_count;
     }
 
     const auto already_running = "A tmux server for '" + name + "' is running. Stop it with: mtxsave stop " + name;
@@ -2666,13 +2704,40 @@ void adopt_session(const Paths& paths, std::string name) {
         prepare_config(paths, project);
         // Panes are found by number, and the first number depends on the settings projects use.
         tmux_check(name, {"-f", (paths.project_state(name) / "tmux.conf").string(), "new-session", "-d", "-s", "0"}, "Cannot start a tmux server for the project");
-        const auto first_pane = std::atoi(trim(tmux(name, {"show-options", "-gwv", "pane-base-index"}, OutputCapture::complete).output).c_str());
-        tmux_check(name, {"kill-server"}, "Cannot stop the temporary tmux server");
+        // Not together with the above, which can run hooks that change this.
+        const auto asked = tmux(name, {"show-options", "-gwv", "pane-base-index", ";", "kill-server"}, OutputCapture::complete);
+        check(asked, "Cannot stop the temporary tmux server");
+        const auto first_pane = std::atoi(asked.output.c_str());
 
         std::ostringstream snapshot, window_lines, configuration;
         std::set<std::string> used;
         const auto output = output_directory(paths, name);
         fs::create_directories(output);
+        std::vector<std::string> captures, texts;
+        bool complete = true;
+        int lines = 0;
+        const auto read_texts = [&] {
+            auto captured = tmux_together(server, captures);
+            for (auto& text : take_answers(captured.output)) texts.push_back(std::move(text));
+            complete = captured.exit_code == 0;
+            captures.clear();
+            lines = 0;
+        };
+        for (const auto& window : windows)
+            for (const auto& pane : window.panes) {
+                if (!complete) break;
+                // The session can't be used while tmux prints a lot of text, so let it do something else in between.
+                if (lines >= 20000) read_texts();
+                if (!captures.empty()) captures.push_back(";");
+                const auto capture = capture_commands(pane.id, pane.full_screen, pane.history > 0);
+                captures.insert(captures.end(), capture.begin(), capture.end());
+                captures.insert(captures.end(), {";", "display-message", "-p", separator});
+                lines += std::min(pane.history, 5000);
+            }
+        if (complete) read_texts();
+        // This fails if a pane has just closed. One by one, the error tells which.
+        complete = complete && texts.size() == pane_count;
+        auto text_of = texts.begin();
         for (const auto& window : windows) {
             window_lines << "window\t" << name << '\t' << window.index << "\t:" << window.name << '\t' << window.active << '\t' << window.flags
                          << '\t' << window.layout << '\t' << (window.automatic_rename.empty() ? ":" : window.automatic_rename) << '\n';
@@ -2702,7 +2767,7 @@ void adopt_session(const Paths& paths, std::string name) {
                     command = "cd " + quote_if_needed(relative.starts_with("-") ? "./" + relative : relative) + (command.empty() ? "" : " && " + command);
                 }
                 configuration << "pane =" << (command.empty() ? "" : " " + command) << '\n';
-                if (const auto text = captured_text(server, pane.id, pane.full_screen, pane.history); !text.empty())
+                if (const auto text = complete ? saved_text(*text_of++) : captured_text(server, pane.id, pane.full_screen, pane.history > 0); !text.empty())
                     write_output(output, name + ":" + position, text);
                 ++number;
             }
