@@ -2,7 +2,7 @@ CXX ?= g++
 CPPFLAGS += -Iinclude
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 PREFIX ?= $(HOME)/.local
-SOURCES := src/main.cpp src/history.cpp src/picker.cpp src/process.cpp src/project.cpp
+SOURCES := src/main.cpp src/codex.cpp src/history.cpp src/picker.cpp src/process.cpp src/project.cpp
 OBJECTS := $(SOURCES:src/%.cpp=build/%.o)
 
 .PHONY: all test install clean FORCE
@@ -11,6 +11,7 @@ all: build/mtxsave
 test: build/mtxsave
 	python3 tests/test_recover.py
 	python3 tests/test_update.py
+	python3 tests/test_codex.py
 
 build/mtxsave: $(OBJECTS) build/flags/LDFLAGS
 	$(CXX) $(CXXFLAGS) $(OBJECTS) $(LDFLAGS) -o $@

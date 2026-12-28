@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/e990d653-bae2-4457-a3f4-1986a9eab272
 
 - **Saves itself.** Detach, reboot, and `mtxsave open NAME` brings back your windows, panes, and what was on screen.
 - **Recovers closed windows.** Press `prefix U` to preview a saved window and bring it back while your other jobs keep running.
-- **Picks up conversations.** Panes running Claude Code reopen where you left off.
+- **Picks up conversations.** Panes running Claude Code or Codex reopen where you left off.
 - **Keeps projects apart.** Each one has its own tmux server.
 - **Switches fast.** `prefix C-p` searches your projects, with a live preview of each.
 - **Tells you when you're needed.** A bell in another project shows up in your status line.

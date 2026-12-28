@@ -1,3 +1,4 @@
+#include "work/codex.hpp"
 #include "work/history.hpp"
 #include "work/picker.hpp"
 #include "work/process.hpp"
@@ -491,7 +492,8 @@ void configure_server(const Paths& paths, const Project& project, const fs::path
     for (const char* editor : {"@resurrect-strategy-vim", "@resurrect-strategy-nvim"}) option(editor, project.editor_sessions ? "session" : "");
     option(capture_option, "off");  // mtxsave saves terminal output itself, and turns this on only to restore it.
     auto programs = project.resurrect_processes;
-    if (project.claude_sessions && programs != ":all:" && programs != "false") programs += programs.empty() ? "claude" : " claude";
+    for (const auto& [wanted, agent] : {std::pair{project.claude_sessions, "claude"}, std::pair{project.codex_sessions, "codex"}})
+        if (wanted && programs != ":all:" && programs != "false") programs += (programs.empty() ? "" : " ") + std::string(agent);
     option("@resurrect-processes", programs);
     const auto command = save_command(paths, name, plugin);
     const auto scripts = plugin / "scripts";
@@ -588,17 +590,15 @@ std::vector<std::string> claude_options(const std::vector<std::string>& argument
         if (complete || !freedom.contains(option.front().substr(0, option.front().find('=')))) kept.insert(kept.end(), option.begin(), option.end());
     return kept;
 }
-bool is_session_id(const std::string& text) {
-    return text.size() == 36 && text.find_first_not_of("0123456789abcdefABCDEF-") == std::string::npos;
-}
 // Whether a saved command can be typed into a shell again: it must do what it did,
-// and not send a prompt to Claude Code.
+// and not send a prompt to Claude Code or Codex.
 bool safe_to_restore(const std::string& command) {
     // tmux types these into a terminal. Even inside quotes, control characters
     // such as carriage return can submit input or edit the command line.
     if (std::any_of(command.begin(), command.end(), [](unsigned char c) { return c < 32 || c == 127; })) return false;
     const auto arguments = split_quoted(command);
     if (!arguments) return false;
+    if (!arguments->empty() && fs::path(arguments->front()).filename() == "codex") return reopens_codex(*arguments);
     if (arguments->empty() || fs::path(arguments->front()).filename() != "claude" || command == "claude") return true;
     const auto size = arguments->size();
     if (arguments->front() != "claude" || size < 3 || (*arguments)[size - 2] != "--resume" || !is_session_id(arguments->back())) return false;
@@ -652,13 +652,27 @@ std::optional<std::string> claude_command(pid_t pid, const std::vector<std::stri
 }
 // The conversation that a saved command goes back to, if any.
 std::string conversation_of(const std::string& command) {
+    if (command.starts_with("codex resume ")) {
+        const auto session = command.substr(command.rfind(' ') + 1);
+        return is_session_id(session) ? session : "";
+    }
     const std::string option = " --resume ";
     const auto at = command.rfind(option);
     if (!command.starts_with("claude ") || at == std::string::npos) return "";
     const auto session = command.substr(at + option.size());
     return is_session_id(session) ? session : "";
 }
-// Conversations that a Claude Code process has open in any terminal.
+// How to get back to the conversation that a Claude Code or Codex process has open, or
+// nothing if this is neither. Empty if there is none to get back to.
+std::optional<std::string> agent_command(pid_t pid, const std::vector<std::string>& arguments) {
+    if (const auto command = claude_command(pid, arguments)) return command;
+    const auto codex = codex_command(pid, arguments);
+    if (!codex) return std::nullopt;
+    std::string command;
+    for (const auto& argument : *codex) command += (command.empty() ? "" : " ") + quote_if_needed(argument);
+    return command;
+}
+// Conversations that a Claude Code or Codex process has open in any terminal.
 std::set<std::string> open_conversations() {
     std::set<std::string> result;
     std::error_code error;
@@ -676,7 +690,7 @@ std::set<std::string> open_conversations() {
             std::istringstream line(read_file(process.path() / "cmdline"));
             for (std::string argument; std::getline(line, argument, '\0');) arguments.push_back(argument);
             if (arguments.empty()) continue;
-            if (const auto command = claude_command(static_cast<pid_t>(std::stol(pid)), arguments))
+            if (const auto command = agent_command(static_cast<pid_t>(std::stol(pid)), arguments))
                 if (const auto conversation = conversation_of(*command); !conversation.empty()) result.insert(conversation);
         } catch (const std::exception&) {}  // It exited, or belongs to someone else.
     }
@@ -700,7 +714,7 @@ std::string foreground_command(const std::string& pane_pid) {
     } catch (const std::exception&) { return ""; }
     if (arguments.empty()) return "";
     if (leader == ::getpid()) return "";  // This very command.
-    if (const auto command = claude_command(leader, arguments)) return *command;
+    if (const auto command = agent_command(leader, arguments)) return *command;
     const std::set<std::string> shells{"bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh"};
     auto program = fs::path(arguments.front()).filename().string();
     if (program.starts_with("-")) program.erase(0, 1);
@@ -1882,6 +1896,7 @@ std::size_t restart_window_programs(const Project& project, const SavedWindow& w
         const auto& pane = window.panes[i];
         if (pane.command.empty() || !safe_to_restore(pane.command)) continue;
         if (!project.claude_sessions && (pane.command == "claude" || pane.command.starts_with("claude "))) continue;
+        if (!project.codex_sessions && (pane.command == "codex" || pane.command.starts_with("codex "))) continue;
         if (const auto conversation = conversation_of(pane.command); !conversation.empty()) {
             // One whose window was just closed needs a moment to go away.
             for (int tries = 0; !conversations || (!queued.contains(conversation) && conversations->contains(conversation) && tries < 10); ++tries) {
@@ -2022,7 +2037,7 @@ void recover_window(const Paths& paths, const std::string& name, const std::opti
         throw;
     }
     std::cout << "Recovered " << label << " from save " << save.number << " in " << name << "\n";
-    if (already_open) std::cout << "A Claude Code conversation in it is already open, so its pane has a shell instead.\n";
+    if (already_open) std::cout << "A conversation in it is already open, so its pane has a shell instead.\n";
 }
 // The tmux session is named after the project when it is created. Rename it
 // in the snapshot the next open restores, so tmux shows the new name. Sessions
@@ -2901,6 +2916,10 @@ void adopt_session(const Paths& paths, std::string name) {
                 auto command = pane.full_command;
                 // --fresh starts a new conversation.
                 if (const auto resume = command.find(" --resume "); command.starts_with("claude") && resume != std::string::npos) command.resize(resume);
+                if (command == "codex resume" || command.starts_with("codex resume ")) {
+                    if (!conversation_of(command).empty()) command.resize(command.rfind(' '));
+                    command.erase(5, 7);
+                }
                 if (pane.directory != root.string()) {
                     const auto relative = pane.directory.starts_with(root.string() + "/") ? pane.directory.substr(root.string().size() + 1) : pane.directory;
                     command = "cd " + quote_if_needed(relative.starts_with("-") ? "./" + relative : relative) + (command.empty() ? "" : " && " + command);

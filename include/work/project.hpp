@@ -17,6 +17,7 @@ struct Project {
     bool editor_sessions{true};
     bool terminal_output{true};
     bool claude_sessions{true};
+    bool codex_sessions{true};
     std::string resurrect_processes;
     std::string on_start, on_stop;  // Shell commands.
     std::vector<Window> windows;

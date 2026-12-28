@@ -77,6 +77,8 @@ editor_sessions = true
 terminal_output = true
 # Reopen Claude Code conversations (default: true).
 claude_sessions = true
+# Reopen Codex conversations (default: true).
+codex_sessions = true
 # Extra programs to restart on restore.
 resurrect_processes = htop
 # Commands to run in the root when the project starts and when it stops.
@@ -171,6 +173,21 @@ shell's startup file instead.
 This uses files that Claude Code keeps in `~/.claude/sessions`. If a future
 version changes them, those panes open as a shell.
 
+### Codex conversations
+
+Panes that were running Codex reopen the same conversation too, with options such
+as `--model`. Nothing is sent, and a prompt given on the command line isn't
+repeated. Turn this off with `codex_sessions = false`.
+
+Codex doesn't say which conversation a terminal has open, so mtxsave looks for the
+name in the terminal's title, and else for the only conversation started in that
+folder since. If that doesn't settle it, the pane opens Codex's own list, where you
+choose. This uses files that Codex keeps in `~/.codex/sessions`.
+
+If Codex was started with an option that mtxsave doesn't know, it comes back without
+those that skip approvals or the sandbox. Conversations opened with `--cloud` or
+`--remote` aren't reopened. A `CODEX_HOME` set only for that command isn't kept.
+
 ## Saving
 
 Projects are saved when you detach or switch, press `prefix C-s`, or run
@@ -192,7 +209,7 @@ that save have the same name, `mtxsave recover --at 13` lets you choose one.
 Recovery adds a window to the running session. An existing `code` stays open
 and the new copy is named `code-recovered`. The layout, pane titles, working
 directories, active pane, and zoom come back. Programs restart under the same
-rules as a full restore, except that a Claude Code conversation already open in
+rules as a full restore, except that a Claude Code or Codex conversation already open in
 a terminal isn't opened twice: its pane gets a shell. Other panes keep running and the saved history stays
 unchanged. Terminal text is available only for the save it was captured with.
 
