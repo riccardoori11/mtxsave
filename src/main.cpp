@@ -40,7 +40,7 @@
 
 namespace work {
 namespace {
-constexpr const char* version = "0.18.0";
+constexpr const char* version = "0.18.1";
 // mtxsave keeps its own files private, but that must not reach what the user
 // runs or creates. This restores the umask mtxsave was started with.
 mode_t user_umask = 0022;  // Set at startup.
