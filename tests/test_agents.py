@@ -169,7 +169,7 @@ class Agents(unittest.TestCase):
         self.wait(lambda: self.alerts() == [("green", "beta"), ("green", "gamma")])
         self.look_at("beta")
         self.wait(lambda: "● gamma" in self.status_line() and "● beta" not in self.status_line())
-        self.claude(beta, "idle")  # Done while it is on screen.
+        self.claude(beta, "idle", ago=1)  # Done while it is on screen.
         time.sleep(2.5)
         self.look_at("menu")
         self.wait(lambda: self.alerts() == [("green", "gamma")])
@@ -181,6 +181,20 @@ class Agents(unittest.TestCase):
         self.look_at("beta")
         self.look_at("menu")  # Without answering.
         self.wait(lambda: self.alerts() == [("yellow", "beta"), ("green", "gamma")])
+
+    def test_leaving_just_as_an_agent_ends(self):
+        self.look_at("beta")
+        pid = self.start("beta", "claude")
+        time.sleep(1.1)  # Terminals arrive in whole seconds.
+        self.claude(pid, "idle")
+        self.look_at("menu")
+        self.wait(lambda: self.alerts() == [("green", "beta")])
+        time.sleep(1.1)
+        self.look_at("beta")  # A short look is enough.
+        self.look_at("menu")
+        self.wait(lambda: self.alerts() == [])
+        time.sleep(2.5)
+        self.assertEqual(self.alerts(), [])
 
     def test_alerts_can_be_turned_off(self):
         self.tmux("beta", "set-option", "-g", "bell-action", "none")

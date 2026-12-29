@@ -305,6 +305,7 @@ constexpr const char* rings_format = "#{m:*1*,#{S:#{W:#{window_bell_flag}}}}";
 struct ServerState {
     bool running{false}, alerts_configured{false}, stuck{false};  // Stuck: it doesn't answer.
     bool attached{false}, quiet{false};  // On screen somewhere, and bell-action none, which turns alerts off.
+    std::int64_t arrived{0};  // When a terminal last came to it, in seconds since 1970.
     std::string alerts;  // The value of alerts_option.
     std::vector<RingingWindow> ringing;
 };
@@ -324,7 +325,7 @@ std::vector<ServerState> server_states(const std::vector<std::string>& names, st
         commands.push_back(tmux_args(names[i], {
             "if-shell", "-F", std::string("#{!=:#{") + ringing_option + "}," + rings + "}",
                 std::string("set-option -gF ") + ringing_option + " " + tmux_quote(rings), ";",
-            "display-message", "-p", std::string("#{?#{m:*[1-9]*,#{S:#{session_attached}}},1,0} #{?#{==:#{bell-action},none},1,0} #{") +
+            "display-message", "-p", std::string("#{?#{m:*[1-9]*,#{S:#{session_attached}}},1,0} #{?#{==:#{bell-action},none},1,0} /#{S:#{session_last_attached}/} #{") +
                 configured_option + "} #{" + alerts_option + "}", ";",
             "list-windows", "-a", "-F", "#{window_bell_flag} #{window_id} #{=20:window_name}"}));
     }
@@ -339,7 +340,10 @@ std::vector<ServerState> server_states(const std::vector<std::string>& names, st
         std::getline(lines, line);
         state.attached = line.starts_with("1");
         state.quiet = line.size() > 2 && line[2] == '1';
-        line.erase(0, 4);
+        line.erase(0, std::min<std::size_t>(line.size(), 4));
+        std::istringstream arrivals(line.substr(0, line.find(' ')));
+        for (std::string time; std::getline(arrivals, time, '/');) state.arrived = std::max<std::int64_t>(state.arrived, std::atoll(time.c_str()));
+        line.erase(0, line.find(' ') == std::string::npos ? line.size() : line.find(' ') + 1);
         const auto space = line.find(' ');
         state.alerts_configured = line.substr(0, space) == alerts_version;
         if (space != std::string::npos) state.alerts = line.substr(space + 1);
@@ -427,7 +431,7 @@ void configure_alerts(const std::string& name, const std::string& status, const 
     }
     (void)tmux_together(name, setup);
 }
-// Its time is when a terminal last left the project. What agents did before was seen.
+// Its time is when a terminal last left the project. What agents did well before was seen.
 fs::path left_file(const Paths& paths, const std::string& name) { return paths.project_state(name) / "left"; }
 void note_left(const Paths& paths, const std::string& name) {
     if (fs::is_directory(paths.project_state(name))) std::ofstream(left_file(paths, name)) << "\n";
@@ -455,10 +459,12 @@ void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answ
             const auto written = fs::last_write_time(file, error);
             const auto left = error ? std::chrono::milliseconds::max() :
                 std::chrono::duration_cast<std::chrono::milliseconds>(fs::file_time_type::clock::to_sys(written).time_since_epoch());
+            // Someone who leaves just as an agent ends hasn't seen that, unless they came because of it.
+            const auto seen = std::max((left - std::chrono::seconds(10)).count(), std::min<std::int64_t>(left.count(), state.arrived * 1000));
             if (const auto found = agents.find(name); found != agents.end())
                 for (const auto& agent : found->second) {
                     waiting = waiting || agent.state == AgentStatus::State::waiting;
-                    done = done || (agent.state == AgentStatus::State::done && agent.since > left.count());
+                    done = done || (agent.state == AgentStatus::State::done && agent.since > seen);
                 }
         }
         if (waiting || done) alerting.emplace_back(name, waiting ? "yellow" : "green");

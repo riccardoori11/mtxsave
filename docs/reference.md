@@ -162,7 +162,8 @@ returns. mtxsave leaves `prefix C-p`, `prefix L`, and `prefix U` alone if you bi
 
 When something in another project needs you, your status line shows `● NAME`:
 
-- **Green:** Claude Code or Codex is done. Visiting the project clears it.
+- **Green:** Claude Code or Codex is done, or was within ten seconds before you left.
+  Visiting the project clears it.
 - **Yellow:** Claude Code or Codex is waiting for your answer or approval, or a
   program rang the terminal bell.
 
