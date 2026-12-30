@@ -1,6 +1,7 @@
 #include "work/agents.hpp"
 #include "work/codex.hpp"
 #include "work/json.hpp"
+#include "work/process.hpp"
 #include "work/project.hpp"
 
 #include <cstdlib>
@@ -32,6 +33,7 @@ AgentStatus claude_status(const std::string& pid, const std::vector<std::string>
 }
 std::map<std::string, std::vector<AgentStatus>> agents_in(const std::vector<std::string>& projects) {
     std::map<std::string, std::vector<AgentStatus>> result;
+    if (projects.empty()) return result;
     const std::set<std::string> wanted(projects.begin(), projects.end()), programs{"claude", "codex", "node", "bun"};
     std::error_code error;
     const char* temporary = std::getenv("TMUX_TMPDIR");
@@ -48,9 +50,16 @@ std::map<std::string, std::vector<AgentStatus>> agents_in(const std::vector<std:
             const auto environment = environment_of(entry.path());
             const auto tmux = environment.find("TMUX");
             if (tmux == environment.end()) continue;
-            const fs::path socket = tmux->second.substr(0, tmux->second.find(','));
+            const auto comma = tmux->second.find(',');
+            const fs::path socket = tmux->second.substr(0, comma);
             const std::string prefix = "mtxsave-", name = socket.filename().string();
             if (!name.starts_with(prefix) || !wanted.contains(name.substr(prefix.size())) || fs::weakly_canonical(socket.parent_path()) != sockets) continue;
+            // The watcher doesn't ask every server on each poll. A stopped one won't
+            // answer a title query, and skipping it lets us notice when it resumes.
+            if (comma != std::string::npos) {
+                const auto start = comma + 1;
+                if (process_suspended(tmux->second.substr(start, tmux->second.find(',', start) - start))) continue;
+            }
             AgentStatus status;
             if (program == "codex") {
                 std::vector<std::string> arguments;

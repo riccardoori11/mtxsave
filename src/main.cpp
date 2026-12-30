@@ -139,12 +139,8 @@ Socket socket_of(const std::string& name, std::chrono::milliseconds patience = a
     socklen_t size = sizeof server;
     if (failed == ENOENT || failed == ECONNREFUSED) found = Socket::closed;
     else if (failed == EAGAIN) found = Socket::suspended;
-    else if (failed == 0 && ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &server, &size) == 0 && server.pid > 0) {
-        // PID (NAME) STATE ..., where NAME can contain anything.
-        std::ifstream file("/proc/" + std::to_string(server.pid) + "/stat");
-        const std::string stat{std::istreambuf_iterator<char>(file), {}};
-        if (const auto name_end = stat.rfind(") "); name_end != std::string::npos && stat.compare(name_end + 2, 1, "T") == 0) found = Socket::suspended;
-    }
+    else if (failed == 0 && ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &server, &size) == 0 && server.pid > 0 &&
+             process_suspended(std::to_string(server.pid))) found = Socket::suspended;
     ::close(fd);
     return found;
 }
@@ -308,6 +304,7 @@ struct ServerState {
     std::int64_t arrived{0};  // When a terminal last came to it, in seconds since 1970.
     std::string alerts;  // The value of alerts_option.
     std::vector<RingingWindow> ringing;
+    bool needs_agent_alerts() const { return running && !quiet && !attached; }
 };
 // Asks everything in one command. Also updates ringing_option, in the same step so
 // that no change is missed in between, but only if it is out of date: setting an
@@ -444,7 +441,11 @@ void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answ
     std::vector<std::pair<std::string, std::string>> alerting;  // Name and color.
     const auto names = configured_projects(paths, false);
     const auto states = server_states(names, timeout);
-    const auto agents = agents_in(names);
+    // Reading a Codex title asks tmux again. Never wait on a server that didn't answer.
+    std::vector<std::string> targets;
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if (states[i].needs_agent_alerts() && states[i].ringing.empty()) targets.push_back(names[i]);
+    const auto agents = agents_in(targets);
     for (std::size_t i = 0; i < names.size(); ++i) {
         const auto& name = names[i];
         const auto& state = states[i];
@@ -453,7 +454,7 @@ void refresh_alerts(const Paths& paths, std::chrono::milliseconds timeout = answ
         // A project that has been running since before mtxsave had alerts.
         if (!state.alerts_configured) configure_alerts(name, server_option(name, "status-right"), server_option(name, "status-right-length"));
         bool waiting = !state.ringing.empty(), done = false;
-        if (!state.quiet && !state.attached) {
+        if (state.needs_agent_alerts()) {
             const auto file = left_file(paths, name);
             if (!fs::exists(file)) note_left(paths, name);  // What was done before mtxsave kept track isn't news.
             std::error_code error;

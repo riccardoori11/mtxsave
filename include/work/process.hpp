@@ -24,6 +24,8 @@ ProcessResult run(const std::vector<std::string>& args, OutputCapture capture = 
 // order. The timeout is for each of them.
 std::vector<ProcessResult> run_all(const std::vector<std::vector<std::string>>& commands, const Environment& environment = {},
                                    std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+// True only if /proc shows that the process is stopped.
+bool process_suspended(const std::string& pid);
 std::optional<std::string> executable(const std::string& name);
 std::string shell_quote(const std::string& value);
 std::string tmux_quote(const std::string& value);
