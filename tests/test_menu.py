@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,9 +18,8 @@ PROJECTS = ("api", "api-v2", "blog", "home")
 
 class MenuTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="mtxsave-")
-        self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name)
+        self.base = Path(tempfile.mkdtemp(prefix="mtxsave-"))
+        self.addCleanup(self.clean)
         self.env = {
             **{key: value for key, value in os.environ.items()
                if not key.startswith("MTXSAVE_") and key not in ("TMUX", "TMUX_PANE")},
@@ -40,6 +40,13 @@ class MenuTest(unittest.TestCase):
         self.keys(f"'{BINARY}' open home", "Enter")
         self.wait_for(lambda: self.attached("home"))
         self.open_menu()
+
+    def clean(self):
+        for _ in range(50):  # A save in the background may still be writing.
+            shutil.rmtree(self.base, ignore_errors=True)
+            if not self.base.exists():
+                return
+            time.sleep(0.05)
 
     def run_command(self, *args, check=True):
         return subprocess.run(args, env=self.env, check=check, capture_output=True, text=True, timeout=20).stdout
@@ -111,6 +118,29 @@ class MenuTest(unittest.TestCase):
         self.keys("q")
         self.wait_for(lambda: "jk move" not in self.screen())
         self.assertTrue(self.attached("home"))
+
+    def test_running_is_green_and_saved_is_blue(self):
+        self.keys("C-c")
+        self.run_command(str(BINARY), "open", "api", "--no-attach")
+        self.run_command(str(BINARY), "open", "blog", "--no-attach")
+        self.run_command(str(BINARY), "stop", "blog")
+
+        def colored(*lines):
+            def found():
+                screen = self.tmux("outer", "capture-pane", "-e", "-p", "-t", "=t:")
+                return all(re.search(line, screen) for line in lines)
+            self.wait_for(found)
+        self.open_menu()
+        colored(r"api\b.*\x1b\[32m *running", r"blog\b.*\x1b\[94m *saved", r"api-v2\b.*\x1b\[2m *configured")
+        self.run_command(str(BINARY), "open", "blog", "--no-attach")  # Changes while the menu is open.
+        colored(r"blog\b.*\x1b\[32m *running")
+        self.run_command(str(BINARY), "stop", "blog")
+        colored(r"blog\b.*\x1b\[94m *saved")
+        self.keys("C-c")
+        self.wait_for(lambda: "projects" not in self.screen())
+        self.keys(f"clear; '{BINARY}' list", "Enter")
+        colored(r"api\s+\x1b\[32mrunning", r"blog\s+\x1b\[94msaved")
+        self.assertIn("blog\tsaved\n", self.run_command(str(BINARY), "list"))
 
     def test_escape_twice_closes(self):
         self.keys("Escape", "Escape")

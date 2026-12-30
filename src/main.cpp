@@ -2697,12 +2697,17 @@ void list_projects(const Paths& paths) {
     const auto names = configured_projects(paths, true);
     const bool has_tmux = executable("tmux").has_value();
     const auto states = has_tmux ? server_states(names) : std::vector<ServerState>(names.size());
+    // The colors of the menu, but only for people: other programs read this too.
+    const char* no_color = std::getenv("NO_COLOR");
+    const bool colors = ::isatty(STDOUT_FILENO) && !(no_color && *no_color);
+    const auto colored = [&](const char* color, const std::string& text) { return colors ? std::string("\033[") + color + "m" + text + "\033[0m" : text; };
     for (std::size_t i = 0; i < names.size(); ++i) {
         const auto& name = names[i];
         const auto& state = states[i];
         const bool snapshot = fs::is_regular_file(paths.snapshots(name) / "last");
-        std::cout << name << "\t" << (state.running ? "running" : state.stuck ? "not responding" : snapshot ? "saved" : "configured");
-        if (!state.ringing.empty()) std::cout << "\t" << describe(state.ringing);
+        std::cout << name << "\t" << (state.running ? colored("32", "running") : state.stuck ? colored("31", "not responding") :
+                                      snapshot ? colored("94", "saved") : colored("2", "configured"));
+        if (!state.ringing.empty()) std::cout << "\t" << colored("33", describe(state.ringing));
         if (!has_tmux) std::cout << " (tmux unavailable)";
         std::cout << "\n";
     }
@@ -3148,6 +3153,7 @@ bool has_server(const std::string& name) {
     ::close(fd);
     return answers;
 }
+bool not_running(PickerItem::Kind kind) { return kind == PickerItem::Kind::saved || kind == PickerItem::Kind::stopped; }
 PickerItem picker_item(const Paths& paths, const std::string& name, const ServerState& state, const std::vector<AgentStatus>& agents) {
     if (state.running) {
         using State = AgentStatus::State;
@@ -3163,7 +3169,7 @@ PickerItem picker_item(const Paths& paths, const std::string& name, const Server
         return {name, "running", PickerItem::Kind::running};
     }
     const auto last = paths.snapshots(name) / "last";
-    if (fs::is_regular_file(last)) return {name, "saved " + time_ago(last), PickerItem::Kind::stopped};
+    if (fs::is_regular_file(last)) return {name, "saved " + time_ago(last), PickerItem::Kind::saved};
     return {name, "configured", PickerItem::Kind::stopped};
 }
 // One that is stuck would hold up the menu each time, so this asks it less often.
@@ -3264,7 +3270,7 @@ void run_picker(const Paths& paths, const std::string& client) {
             std::vector<std::size_t> changing;
             std::vector<std::string> names;
             for (std::size_t i = 0; i < items.size(); ++i) {
-                if (items[i].kind == PickerItem::Kind::stopped && !has_server(items[i].name)) continue;
+                if (not_running(items[i].kind) && !has_server(items[i].name)) continue;
                 changing.push_back(i);
                 names.push_back(items[i].name);
             }
@@ -3273,7 +3279,7 @@ void run_picker(const Paths& paths, const std::string& client) {
         },
         [&](const PickerItem& item, std::size_t) {
             if (item.kind == PickerItem::Kind::stuck) return PickerPreview{"", "Its tmux server isn't responding.\nIt may be suspended, or very busy.", true};
-            return item.kind == PickerItem::Kind::stopped ? stopped_preview(paths, item.name) : running_preview(item.name);
+            return not_running(item.kind) ? stopped_preview(paths, item.name) : running_preview(item.name);
         }};
     const auto load = [&] {
         std::vector<PickerItem> items;
@@ -3284,7 +3290,7 @@ void run_picker(const Paths& paths, const std::string& client) {
             // First those that need you, then the other running ones.
             const auto rank = [](const PickerItem& item) {
                 using Kind = PickerItem::Kind;
-                return item.kind == Kind::waiting ? Kind::alert : item.kind == Kind::working || item.kind == Kind::done ? Kind::running : item.kind;
+                return item.kind == Kind::waiting ? Kind::alert : item.kind == Kind::working || item.kind == Kind::done ? Kind::running : item.kind == Kind::saved ? Kind::stopped : item.kind;
             };
             return rank(a) < rank(b);
         });
@@ -3357,12 +3363,12 @@ void show_menu(const Paths& paths, std::string client, PickerMode mode = PickerM
         const auto& name = others[i];
         const auto& state = states[i];
         if (!state.running)
-            entries.push_back({name, state.stuck ? "not responding" : fs::is_regular_file(paths.snapshots(name) / "last") ? "saved" : "configured", 2});
+            entries.push_back({name, state.stuck ? "#[fg=red]not responding" : fs::is_regular_file(paths.snapshots(name) / "last") ? "#[fg=brightblue]saved" : "configured", 2});
         else if (!state.ringing.empty()) {
             auto text = "● " + describe(state.ringing);
             std::replace(text.begin(), text.end(), '#', ' ');  // Special in menu text.
             entries.push_back({name, text, 0});
-        } else entries.push_back({name, "running", 1});
+        } else entries.push_back({name, "#[fg=green]running", 1});
         name_width = std::max(name_width, name.size());
     }
     // Creating a project needs a popup, which tmux has had since 3.2.

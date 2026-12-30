@@ -7,7 +7,7 @@
 namespace work {
 enum class PickerMode { projects, recovery };
 struct PickerItem {
-    enum class Kind { alert, waiting, working, done, running, stuck, stopped, missing, copy };
+    enum class Kind { alert, waiting, working, done, running, stuck, saved, stopped, missing, copy };
     std::string name;
     std::string state;
     Kind kind{Kind::stopped};

@@ -29,7 +29,7 @@
 | `mtxsave kill [NAME]` | Stop a project without saving |
 | `mtxsave rename OLD NEW` | Rename a stopped project |
 | `mtxsave delete NAME [--worktree]` | Delete a stopped project and its snapshots; `--worktree` also removes the folder of a branch workspace |
-| `mtxsave list` | Show each project as `running`, `saved`, or `configured` |
+| `mtxsave list` | Show each project as `running` (green), `saved` (blue), or `configured`. No colors in a pipe or with `NO_COLOR` |
 | `mtxsave config NAME` | Print the path of a project's configuration |
 
 `--fresh` builds from the configuration instead of the snapshot, if the project
@@ -113,7 +113,8 @@ Shared tmux settings, such as key bindings, go in `~/.config/mtxsave/tmux.conf`.
 ## Project menu
 
 `prefix C-p` lists your other projects, with a live preview of the selected one.
-Projects that need you come first, then running ones.
+Projects that need you come first, then running ones. Running projects are green,
+saved ones blue, and those that were never opened gray.
 
 If a project runs Claude Code or Codex, the menu says what it is doing: `working`,
 `waiting for you` when it asks something or needs your approval, or `done 5m ago`.

@@ -365,7 +365,8 @@ private:
         const std::string number = !typing_ && row < 9 ? std::to_string(row + 1) : " ";
         const bool needs_you = item.kind == Kind::alert || item.kind == Kind::waiting;
         const std::string color = needs_you ? "\033[33m" : item.kind == Kind::stuck ? "\033[31m" : item.kind == Kind::working ? "\033[36m" :
-                                  item.kind == Kind::running || item.kind == Kind::done || item.kind == Kind::missing ? "\033[32m" : dim;
+                                  item.kind == Kind::running || item.kind == Kind::done || item.kind == Kind::missing ? "\033[32m" :
+                                  item.kind == Kind::saved ? "\033[94m" : dim;
         return spread((current ? "\033[1;36m▌\033[0m " : "  ") + std::string(dim) + number + reset + "  " +
                           (current ? "\033[1m" : "") + item.name + reset,
                       color + (needs_you ? "● " : "") + item.state + reset, list_width_ - 1);
