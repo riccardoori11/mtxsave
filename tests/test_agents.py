@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -202,6 +203,48 @@ class Agents(unittest.TestCase):
         for name in ("beta", "gamma"):
             self.claude(self.start(name, "claude"), "idle")
         self.wait(lambda: self.alerts() == [("green", "gamma")])
+
+    def test_alerts_skip_quiet_and_attached_codex_panes(self):
+        self.start("beta", "codex")
+        self.title("beta", "[ ! ] Action Required Fix it | home")
+        # Record title requests from the explicit alerts command, not the status line.
+        queries = self.home / "queries"
+        wrapper = self.home / "tmux"
+        wrapper.write_text('#!/bin/sh\nif [ "$1" = -S ]; then echo "$2" >> "$HOME/queries"; fi\nexec "$REAL_TMUX" "$@"\n')
+        wrapper.chmod(0o755)
+        self.env["REAL_TMUX"] = shutil.which("tmux", path=self.env["PATH"])
+        self.env["PATH"] = str(self.home) + ":" + self.env["PATH"]
+        self.tmux("beta", "set-option", "-g", "bell-action", "none")
+        self.mtx("alerts")
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(queries.exists())
+        self.look_at("beta")
+        self.tmux("beta", "set-option", "-g", "bell-action", "any")
+        self.mtx("alerts")
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(queries.exists())
+        self.look_at("menu")
+        self.mtx("alerts")
+        self.assertEqual(self.alerts(), [("yellow", "beta")])
+        self.assertIn("mtxsave-beta", queries.read_text())
+
+    def test_suspended_codex_does_not_hold_up_alerts(self):
+        self.look_at("menu")
+        for window in ("code", "tools"):
+            self.start("beta", "codex", window)
+        self.title("beta", "[ ! ] Action Required Fix it | home")
+        self.wait(lambda: self.alerts() == [("yellow", "beta")])
+        server = int(self.tmux("beta", "display-message", "-p", "#{pid}"))
+        os.kill(server, signal.SIGSTOP)
+        try:
+            # The watcher must see that beta disappeared, then notice it on resume.
+            self.wait(lambda: self.alerts() == [])
+            started = time.monotonic()
+            self.mtx("open", "alpha", "--no-attach")
+            self.assertLess(time.monotonic() - started, 1.5)  # A title timeout costs a second per pane.
+        finally:
+            os.kill(server, signal.SIGCONT)
+        self.wait(lambda: self.alerts() == [("yellow", "beta")])
 
     def test_projects_from_an_older_version_get_it(self):
         self.tmux("menu", "set-option", "-g", "@mtxsave_alerts_configured", "1")

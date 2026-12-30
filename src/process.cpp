@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <poll.h>
@@ -220,6 +221,14 @@ std::vector<ProcessResult> run_all(const std::vector<std::vector<std::string>>& 
     return results;
 }
 
+bool process_suspended(const std::string& pid) {
+    if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos) return false;
+    // PID (NAME) STATE ..., where NAME can contain anything.
+    std::ifstream file("/proc/" + pid + "/stat");
+    const std::string stat{std::istreambuf_iterator<char>(file), {}};
+    const auto name_end = stat.rfind(") ");
+    return name_end != std::string::npos && stat.compare(name_end + 2, 1, "T") == 0;
+}
 std::optional<std::string> executable(const std::string& name) {
     if (name.find('/') != std::string::npos) {
         if (::access(name.c_str(), X_OK) == 0) return name;
