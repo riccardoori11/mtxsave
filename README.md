@@ -32,6 +32,20 @@ curl -fsSL https://github.com/riccardoori11/mtxsave/releases/latest/download/mtx
 Make sure `~/.local/bin` is on your `PATH`. To build from source instead, run
 `make && make install` (C++20).
 
+## Older tmux
+
+mtxsave works best with tmux 3.5 or newer (check with `tmux -V`). Before that:
+
+- **Escape is slow in the menu.** tmux waits half a second after the key. To
+  shorten it, add `set -sg escape-time 10` to `~/.config/mtxsave/tmux.conf`,
+  then stop and reopen your projects.
+- **`mtxsave recover` can miss a window** whose name looks like a shell
+  variable, such as `$HOME`. Seen on tmux 3.2a.
+- **tmux 3.0 and 3.1** show the menu as a plain list, miss some alerts, and don't
+  save a project when you switch away from it.
+
+mtxsave is mainly tested on tmux 3.5a, so older versions may have other problems.
+
 ## Use
 
 ```sh
