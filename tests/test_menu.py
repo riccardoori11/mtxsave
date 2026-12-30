@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """The project menu's keys, typed into a real terminal: insert mode, normal mode and Tab."""
 
+import fcntl
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import shutil
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 
@@ -103,6 +108,48 @@ class MenuTest(unittest.TestCase):
     def test_tab_without_a_match_changes_nothing(self):
         self.keys("nosuch", "Tab")
         self.shows("> nosuch ", "No match")
+
+    def test_preview_reuse_and_refresh(self):
+        # Drive the popup directly so we can inspect each completed frame.
+        self.keys("C-c")
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+
+        def resize(columns):
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
+
+        def frame(keys=b""):
+            if keys:
+                os.write(master, keys)
+            output = b""
+            while b"\x1b[?25h" not in output:
+                self.assertTrue(select.select([master], [], [], 5)[0], output)
+                output += os.read(master, 16384)
+            return output
+
+        def configure(project, window):
+            path = self.base / "config" / "projects" / (project + ".conf")
+            path.write_text(f"root = {self.base / 'root'}\n[window {window}]\npane =\n")
+
+        configure("api", "initial")
+        configure("api-v2", "second")
+        resize(120)
+        env = dict(self.env, TMUX="mtxsave-home,1,0")
+        client = subprocess.Popen([BINARY, "menu", "--popup", "unused"], env=env,
+                                  stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        self.addCleanup(client.wait, timeout=5)
+        self.addCleanup(client.terminate)
+        self.assertIn(b"initial", frame())
+        configure("api", "changed")
+        self.assertNotIn(b"changed", frame(b"a"))  # Same item, within the refresh interval.
+        self.assertIn(b"second", frame(b"\x0e"))  # Ctrl-N
+        self.assertIn(b"changed", frame(b"\x10"))  # Ctrl-P
+        configure("api", "resized")
+        resize(100)
+        self.assertIn(b"resized", frame(b"p"))
+        configure("api", "updated")
+        self.assertIn(b"updated", frame())  # Periodic refresh without another key.
 
     def test_escape_makes_keys_commands_and_i_types_again(self):
         self.keys("jq")

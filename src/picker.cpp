@@ -24,6 +24,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Action = PickerChoice::Action;
 using Kind = PickerItem::Kind;
+constexpr auto preview_interval = std::chrono::milliseconds(500);
 constexpr const char* reset = "\033[0m";
 constexpr const char* dim = "\033[2m";
 
@@ -248,7 +249,11 @@ public:
             draw();
             // Slow down when the menu was left open.
             const bool idle = Clock::now() - used > std::chrono::seconds(30);
-            auto key = keys.next(idle ? 5000 : 500);
+            auto wait = idle ? std::chrono::milliseconds(5000) : preview_interval;
+            // Typing shouldn't postpone updates to the pane we're watching.
+            if (!idle && preview_)
+                wait = std::chrono::ceil<std::chrono::milliseconds>(preview_->due - Clock::now());
+            auto key = keys.next(static_cast<int>(std::max(wait, std::chrono::milliseconds::zero()).count()));
             if (key.type != Key::Type::none) used = Clock::now();
             // Handle everything typed so far before drawing again.
             for (;; key = keys.next(0)) {
@@ -257,6 +262,7 @@ public:
             }
             if (source_.refresh && Clock::now() - refreshed > std::chrono::seconds(2)) {
                 source_.refresh(items_);
+                preview_.reset();
                 refreshed = Clock::now();
             }
         }
@@ -371,11 +377,31 @@ private:
                           (current ? "\033[1m" : "") + item.name + reset,
                       color + (needs_you ? "● " : "") + item.state + reset, list_width_ - 1);
     }
+    // Keep only the visible part of one capture. A fresh capture can take
+    // longer than the interval itself, so start its lifetime when it arrives.
+    struct SidePreview {
+        std::size_t index;
+        Clock::time_point due;
+        std::vector<std::string> lines;
+    };
+    const std::vector<std::string>& side_preview(int width, int height) {
+        const auto index = selected_ < matches_.size() ? matches_[selected_] : items_.size();
+        if (!preview_ || preview_->index != index || Clock::now() >= preview_->due) {
+            PickerPreview preview;
+            if (index < items_.size()) preview = source_.preview(items_[index], index);
+            else if (projects_) preview = {"New project", "Choose a folder and a name.", true};
+            auto text = fit_preview(preview, width, height - 2);
+            text.insert(text.begin(), {fit(preview.title, width), ""});
+            text.shrink_to_fit();  // A large save can have many more lines than fit.
+            preview_ = SidePreview{index, Clock::now() + preview_interval, std::move(text)};
+        }
+        return preview_->lines;
+    }
     void draw() {
         winsize size{};
         if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) < 0 || size.ws_row == 0 || size.ws_col == 0) size = {24, 80, 0, 0};
         const int height = size.ws_row, width = size.ws_col;
-        if (height != height_ || width != width_) { shown_.clear(); write_all("\033[0m\033[2J"); }
+        if (height != height_ || width != width_) { shown_.clear(); preview_.reset(); write_all("\033[0m\033[2J"); }
         height_ = height;
         width_ = width;
 
@@ -423,18 +449,15 @@ private:
             if (create_row_ < height) put(height, fit(std::string(dim) + keys, list_width_ - 1));
         } else put(height, fit(std::string(dim) + keys, list_width_ - 1));
 
-        PickerPreview preview;
-        if ((preview_width > 0 || stacked) && selected_ < matches_.size())
-            preview = source_.preview(items_[matches_[selected_]], matches_[selected_]);
-        else if (creating) preview = {"New project", "Choose a folder and a name.", true};
         if (stacked && !matches_.empty()) {
+            const auto index = matches_[selected_];
+            const auto preview = source_.preview(items_[index], index);
             int row = 3 + list_height_;
             put(row++, rule);
             put(row++, fit(preview.title, width - 1));
             for (const auto& line : fit_preview(preview, width - 1, height - row)) put(row++, line);
         } else if (preview_width > 0) {
-            auto text = fit_preview(preview, preview_width, height - 2);
-            text.insert(text.begin(), {fit(preview.title, preview_width), ""});
+            const auto& text = side_preview(preview_width, height);
             for (int row = 1; row <= height; ++row) {
                 const auto index = static_cast<std::size_t>(row - 1);
                 lines[index] += "\033[" + std::to_string(list_width_) + "G" + dim + (row == 2 ? "├" : "│") + reset;
@@ -466,6 +489,7 @@ private:
     std::size_t selected_{0}, first_{0};
     int height_{0}, width_{0}, wanted_width_{0}, list_width_{0}, list_height_{0}, create_row_{0};
     std::vector<std::string> shown_;
+    std::optional<SidePreview> preview_;
 };
 }
 
