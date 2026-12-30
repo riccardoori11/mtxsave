@@ -115,6 +115,73 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(history, self.mtx("history"))
         self.assertFalse((self.home / "stopped").exists())
 
+    def test_save_many_linked_windows(self):
+        # Exercise both 16 KB command limits with only three running shells.
+        self.start()
+        self.tmux("new-window", "-d", "-n", "third")
+        self.tmux("set-window-option", "-t", "demo:0", "automatic-rename", "off")
+        self.tmux("set-window-option", "-t", "demo:1", "automatic-rename", "on")
+        self.tmux("set-window-option", "-u", "-t", "demo:2", "automatic-rename")
+        for i in range(3):
+            self.tmux("send-keys", "-t", f"demo:{i}", f"echo CAPTURE_{i}", "Enter")
+            self.wait_for(lambda: f"CAPTURE_{i}" in self.tmux("capture-pane", "-p", "-t", f"demo:{i}"))
+        links = []
+        for i in range(3, 260):
+            links.extend(["link-window", "-d", "-s", f"demo:{i % 3}", "-t", f"demo:{i}", ";"])
+        self.tmux(*links[:-1])
+
+        # An out-of-tree CMake build needs a bundled copy for direct saving.
+        program = BINARY
+        if "MTXSAVE_RESURRECT_DIR" in self.env:
+            (self.home / "bin").mkdir()
+            program = shutil.copy2(BINARY, self.home / "bin/mtxsave")
+            (self.home / "third_party").symlink_to(ROOT / "third_party")
+            del self.env["MTXSAVE_RESURRECT_DIR"]
+        wrapper = self.home / "tmux"
+        wrapper.write_text("""#!/bin/sh
+echo "$3" >> "$HOME/calls"
+exec "$REAL_TMUX" "$@"
+""")
+        wrapper.chmod(0o755)
+        self.env.update(REAL_TMUX=shutil.which("tmux"), PATH=f"{self.home}:{self.env['PATH']}")
+        self.command(program, "save", "demo")
+        calls = (self.home / "calls").read_text().splitlines()
+        self.assertLess(len(calls), 25)  # No fallback to the script or one call per pane.
+        windows = [line.split("\t") for line in self.last.read_text().splitlines() if line.startswith("window\t")]
+        self.assertEqual(len(windows), 260)
+        for i, window in enumerate(windows):
+            self.assertEqual((window[2], window[7]), (str(i), ("off", "on", ":")[i % 3]))
+            self.assertIn(f"CAPTURE_{i % 3}", (self.state / "output" / f"demo:{i}.0").read_text())
+
+    def test_save_output_disconnected_midway(self):
+        self.start(bindings="set -g history-limit 5500")
+        self.tmux("send-keys", "-t", "demo:code", "seq 5000", "Enter")
+        self.wait_for(lambda: int(self.tmux("display-message", "-t", "demo:code", "-p", "#{history_size}")) > 4900)
+        for i in range(2, 7):
+            self.tmux("link-window", "-d", "-s", "demo:0", "-t", f"demo:{i}")
+        self.mtx("save")
+        output = self.state / "output"
+        previous = {f.name: f.read_bytes() for f in output.iterdir()}
+        self.assertIn(b"4999", previous["demo:6.0"])
+
+        # Disconnect after a batch is written to the staging directory.
+        wrapper = self.home / "tmux"
+        wrapper.write_text("""#!/bin/sh
+if [ "$3" = capture-pane ]; then
+    if [ -e "$HOME/first" ]; then
+        "$REAL_TMUX" -L mtxsave-demo kill-server
+        exit 1
+    fi
+    touch "$HOME/first"
+fi
+exec "$REAL_TMUX" "$@"
+""")
+        wrapper.chmod(0o755)
+        self.env.update(REAL_TMUX=shutil.which("tmux"), PATH=f"{self.home}:{self.env['PATH']}")
+        self.assertIn("terminal output can't be saved", self.mtx("stop", "demo", error=True))
+        self.assertEqual(previous, {f.name: f.read_bytes() for f in output.iterdir()})
+        self.assertFalse(list(self.state.glob("output.new-*")))
+
     def test_versions_copies_and_output(self):
         self.start()
         self.tmux("select-pane", "-t", "demo:code", "-T", "first")
