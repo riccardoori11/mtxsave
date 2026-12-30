@@ -369,6 +369,7 @@ std::string server_option(const std::string& name, const std::string& option) {
 }
 // Runs tmux commands on one particular server.
 using TmuxServer = std::function<ProcessResult(std::vector<std::string>)>;
+constexpr std::size_t tmux_batch_limit = 12000;  // Leave room for tmux's message header.
 // Runs commands separated by ";" together, or in a few parts if they are longer than
 // the 16 KB that tmux accepts at once. Stops at the first part that fails.
 ProcessResult tmux_together(const TmuxServer& server, const std::vector<std::string>& commands) {
@@ -385,7 +386,7 @@ ProcessResult tmux_together(const TmuxServer& server, const std::vector<std::str
         const auto end = std::find(start, commands.end(), ";");
         std::size_t size = 2;
         for (auto argument = start; argument != end; ++argument) size += argument->size() + 1;
-        if (!part.empty() && length + size > 12000) {
+        if (!part.empty() && length + size > tmux_batch_limit) {
             if (!run_part()) return all;
             part.clear();
             length = 0;
@@ -1147,44 +1148,58 @@ void save_output(const Paths& paths, const std::string& name) {
     try {
         fs::create_directories(fresh);
         struct Pane { std::string id, file; bool full_screen, history; };
-        std::vector<Pane> found;
+        std::vector<Pane> batch;
+        std::vector<std::string> commands;
+        std::size_t bytes = 0;
+        int history_lines = 0;
+        std::random_device random;
+        const auto separator = "mtxsave-" + std::to_string(random()) + "-" + std::to_string(random()) + "\n";
+        const auto save_batch = [&] {
+            const auto result = server(std::move(commands));
+            std::size_t start = 0;
+            for (const auto& pane : batch) {
+                std::string text;
+                try {
+                    if (result.exit_code == 0) {
+                        const auto end = result.output.find(separator, start);
+                        if (end == std::string::npos) throw std::runtime_error("Cannot read the text of the panes");
+                        text = saved_text(result.output.substr(start, end - start));
+                        start = end + separator.size();
+                    } else {  // A pane may have closed. Retry just this batch one pane at a time.
+                        text = captured_text(server, pane.id, pane.full_screen, pane.history);
+                    }
+                } catch (const std::exception&) {
+                    if (!running(name)) throw;  // Keep what was saved before.
+                    continue;                   // Only this pane has closed.
+                }
+                if (!text.empty()) write_output(fresh, pane.file, text);
+            }
+            batch.clear();
+            commands.clear();
+            bytes = 0;
+            history_lines = 0;
+        };
         std::istringstream lines(panes.output);
         for (std::string line; std::getline(lines, line);) {
             std::istringstream fields(line);
             std::string id, position, session;
             int full_screen = 0, history = 0;
             if (!(fields >> id >> full_screen >> history >> position) || !fields.get() || !std::getline(fields, session)) continue;
-            found.push_back({id, session + ":" + position, full_screen != 0, history > 0});
-        }
-        // All panes in one command, with a line after each that can't be in their text.
-        std::random_device random;
-        const auto separator = "mtxsave-" + std::to_string(random()) + "-" + std::to_string(random()) + "\n";
-        std::vector<std::string> commands;
-        for (const auto& pane : found) {
+            // Keep each pane's captures and separator together. Write long histories
+            // as we go so that the entire project's scrollback never has to fit in memory.
+            auto capture = capture_commands(id, full_screen != 0, history > 0);
+            capture.insert(capture.end(), {";", "display-message", "-p", separator.substr(0, separator.size() - 1)});
+            std::size_t size = 2;  // Including the ";" between panes.
+            for (const auto& arg : capture) size += arg.size() + 1;
+            const auto count = std::min(history, 5000);
+            if (!batch.empty() && (bytes + size > tmux_batch_limit || history_lines + count > 20000)) save_batch();
             if (!commands.empty()) commands.push_back(";");
-            const auto capture = capture_commands(pane.id, pane.full_screen, pane.history);
             commands.insert(commands.end(), capture.begin(), capture.end());
-            commands.insert(commands.end(), {";", "display-message", "-p", separator.substr(0, separator.size() - 1)});
+            batch.push_back({id, session + ":" + position, full_screen != 0, history > 0});
+            bytes += size;
+            history_lines += count;
         }
-        // This fails if a pane has just closed, or there are too many for one command.
-        const auto all = found.empty() ? ProcessResult{} : server(commands);
-        std::size_t start = 0;
-        for (const auto& pane : found) {
-            std::string text;
-            try {
-                if (all.exit_code == 0) {
-                    const auto end = all.output.find(separator, start);
-                    if (end == std::string::npos) throw std::runtime_error("Cannot read the text of the panes");
-                    text = saved_text(all.output.substr(start, end - start));
-                    start = end + separator.size();
-                } else text = captured_text(server, pane.id, pane.full_screen, pane.history);
-            }
-            catch (const std::exception&) {
-                if (!running(name)) throw;  // Keep what was saved before.
-                continue;                   // Only this pane has closed.
-            }
-            if (!text.empty()) write_output(fresh, pane.file, text);
-        }
+        if (!batch.empty()) save_batch();
         write_output(fresh, output_snapshot, fs::read_symlink(paths.snapshots(name) / "last").string() + "\n");
         fs::remove_all(directory);
         fs::rename(fresh, directory);
@@ -1282,7 +1297,7 @@ public:
             argument = argument_escape(argument);
             size += argument.size() + 1;
         }
-        if (batches_.empty() || length_ + size > 12000) { batches_.emplace_back(); length_ = 0; }
+        if (batches_.empty() || length_ + size > tmux_batch_limit) { batches_.emplace_back(); length_ = 0; }
         else batches_.back().push_back(";");
         batches_.back().insert(batches_.back().end(), command.begin(), command.end());
         length_ += size;
@@ -1478,7 +1493,9 @@ bool save_directly(const Paths& paths, const std::string& name) {
             names.insert(names.end(), {"show-options", "-w", "-v", "-t", record[7], "automatic-rename", ";", "display-message", "-p", "=", ";"});
     if (names.empty()) return false;
     names.pop_back();
-    const auto renames = tmux(name, names, OutputCapture::complete);
+    const auto renames = tmux_together([&](std::vector<std::string> args) {
+        return tmux(name, std::move(args), OutputCapture::complete);
+    }, names);
     if (renames.exit_code != 0) return false;  // A window was closed meanwhile.
     std::istringstream rename_lines(renames.output);
     std::string text;
@@ -1496,6 +1513,7 @@ bool save_directly(const Paths& paths, const std::string& name) {
             if (record.size() != 8) return false;
             std::string value;
             for (std::string line; std::getline(rename_lines, line) && line != "=";) value = line;
+            if (!rename_lines) return false;  // Missing the end of a window's answer.
             record[7] = value.empty() ? ":" : value;
             record[3] = without_escapes(record[3]);  // Like the script.
         } else if (record[0] != "state" || record.size() != 3) return false;
